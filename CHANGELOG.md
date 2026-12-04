@@ -15,6 +15,13 @@ All notable changes to Pelagos are documented in this file. The format is based 
   GPU, parallel host-side preparation of syndromes and observables, and decoded errors
   returned through shared memory. The default backend and the decoding kernels are unchanged.
   See [docs/process-backend.md](docs/process-backend.md).
+- `pelagos.bench`, benchmark and equivalence tooling for the Triton decoder: timed decoding
+  runs on a stim circuit (shots/s, iterations per shot, logical error rate) with a command
+  line (`python -m pelagos.bench.throughput`), per-kernel timings at a chosen number of
+  active lanes (`python -m pelagos.bench.kernel_bench`), a per-shot bit-identity check, and
+  a paired statistical comparison (McNemar on failures and convergence, iteration shift)
+  for changes that are not bit-identical. No decoder changes. See
+  [docs/benchmarking.md](docs/benchmarking.md).
 
 ### Fixed
 

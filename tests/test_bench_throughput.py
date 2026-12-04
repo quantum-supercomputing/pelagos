@@ -1,0 +1,135 @@
+# (C) Copyright IBM 2026
+#
+# This code is licensed under the Apache License, Version 2.0. You may
+# obtain a copy of this license in the LICENSE file in the root directory
+# of this source tree or at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# Any modifications or derivative works of this code must retain this
+# copyright notice, and modified files need to carry a notice indicating
+# that they have been altered from the originals.
+
+"""Tests for pelagos.bench.throughput: timed decoding runs and saved outcomes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch", reason="torch not installed (install the 'gpu' extra)")
+pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
+pytest.importorskip("triton", reason="triton not installed (install the 'gpu' extra)")
+
+from pelagos.bench.equivalence import assert_bit_identical  # noqa: E402
+from pelagos.bench.throughput import DecoderSpec, run_benchmark  # noqa: E402
+from pelagos.bench.workloads import load_workload  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA not available (Triton requires a GPU)"
+)
+
+_BB_DIR = Path(__file__).parent / "testdata" / "bicycle_bivariate"
+CIRCUIT_18 = next(
+    p
+    for p in sorted(_BB_DIR.glob("*.stim.gz"))
+    if "bicycle_bivariate_18_4_3_memory_X," in p.name and "error_rate=0.003," in p.name
+)
+W18 = load_workload("bb18_x", CIRCUIT_18)
+OUTPUT_KEYS = {"fail", "converged", "found_count", "iterations", "weights", "ehash"}
+
+
+def test_run_benchmark_relay_fields(tmp_path: Path) -> None:
+    """A relay run reports timing, iterations and cache metadata and saves per-shot outcomes."""
+    r = run_benchmark(
+        W18, DecoderSpec(mode="relay"), B=64, n_batches=2, seed=3, outputs_path=tmp_path / "o.npz"
+    )
+    assert r.n_shots == 128 and r.n_batches == 2
+    assert r.warmup_s > 0 and r.wall_s > 0 and r.shots_per_s > 0
+    assert r.total_lane_iterations > 0 and r.us_per_lane_iteration > 0
+    assert 0.0 <= r.ler <= 1.0 and 0.0 <= r.conv_rate <= 1.0
+    assert r.tune_cache and r.tune_cache_sha256 and r.gpu_name
+    assert not r.budget_hit and not r.oom
+    z = np.load(tmp_path / "o.npz")
+    assert set(z.files) == OUTPUT_KEYS
+    assert all(z[k].shape == (128,) for k in z.files)
+    assert z["ehash"].dtype == np.uint64 and z["iterations"].dtype == np.int32
+
+
+def test_run_benchmark_repeatable(tmp_path: Path) -> None:
+    """Two runs with the same seed and batch size save bit-identical outcomes."""
+    for i in (1, 2):
+        run_benchmark(
+            W18,
+            DecoderSpec(mode="relay"),
+            B=64,
+            n_batches=2,
+            seed=3,
+            outputs_path=tmp_path / f"{i}.npz",
+        )
+    a, b = np.load(tmp_path / "1.npz"), np.load(tmp_path / "2.npz")
+    assert_bit_identical(dict(a), dict(b))
+
+
+def test_run_benchmark_budget_stops_early() -> None:
+    """An exhausted time budget stops after the first timed batch and is reported."""
+    r = run_benchmark(
+        W18, DecoderSpec(mode="relay"), B=64, n_batches=1000, seed=3, max_seconds=1e-9
+    )
+    assert r.budget_hit and r.n_batches == 1 and r.n_shots == 64
+
+
+def test_run_benchmark_rust_mode() -> None:
+    """The Rust mode decodes on all CPU cores and reports the core count."""
+    pytest.importorskip("relay_bp", reason="relay_bp not installed (install the 'rust' extra)")
+    r = run_benchmark(W18, DecoderSpec(mode="rust"), B=64, n_batches=1, seed=3)
+    assert r.gpu_name.startswith("cpu:") and r.shots_per_s > 0
+    assert r.n_shots == 64 and not r.gpu_busy
+
+
+def test_converged_means_at_least_one_solution(tmp_path: Path) -> None:
+    """A shot counts as converged when it found at least one solution (found_count > 0)."""
+    run_benchmark(
+        W18, DecoderSpec(mode="relay"), B=64, n_batches=2, seed=3, outputs_path=tmp_path / "o.npz"
+    )
+    z = np.load(tmp_path / "o.npz")
+    assert "found_count" in z.files
+    assert (z["converged"] == (z["found_count"] > 0)).all()
+
+
+def test_tune_cache_changed_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run that writes the autotune cache reports it; a run that only reads it does not."""
+    from pelagos import autotune
+
+    monkeypatch.setattr(autotune, "DEFAULT_CACHE", tmp_path / "tune.json")
+    first = run_benchmark(W18, DecoderSpec(mode="relay"), B=32, n_batches=1, seed=3)
+    second = run_benchmark(W18, DecoderSpec(mode="relay"), B=32, n_batches=1, seed=3)
+    assert first.tune_cache_sha256 == "missing" and first.tune_cache_changed
+    assert second.tune_cache_sha256 != "missing" and not second.tune_cache_changed
+
+
+def test_gpu_busy_rule() -> None:
+    """Unknown state, utilisation or another process count as busy; memory use alone does not."""
+    from pelagos.bench.throughput import _is_busy
+
+    assert not _is_busy(0, 5, 0)
+    assert _is_busy(-1, -1, 0)
+    assert _is_busy(50, 5, 0)
+    assert not _is_busy(0, 4096, 0)
+    assert _is_busy(0, 5, 1)
+
+
+def test_own_memory_does_not_flag_busy() -> None:
+    """Memory held by the benchmarking process itself is not counted as a foreign process."""
+    from pelagos.bench.throughput import _gpu_state
+
+    _, _, _, foreign_before = _gpu_state()
+    if foreign_before < 0:
+        pytest.skip("nvidia-smi is not available")
+    if foreign_before > 0:
+        pytest.skip("another process is using the GPU")
+    hold = torch.empty(2**31, dtype=torch.uint8, device="cuda")
+    _, _, mem_mb, foreign = _gpu_state()
+    del hold
+    assert mem_mb >= 2048
+    assert foreign == 0
