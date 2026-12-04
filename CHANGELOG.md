@@ -32,6 +32,17 @@ All notable changes to Pelagos are documented in this file. The format is based 
   second CUDA stream). All are off by default, and each leaves every output bitwise equal
   to the default path.
 
+### Changed
+
+- Faster throughput-mode defaults, with corrections, convergence and iteration counts
+  unchanged: `done_check_interval` defaults to 64 (the host reads the all-done flag once per
+  64 iterations instead of every iteration), the v2c kernels no longer store the mixed
+  priors (`lambda_`), which nothing reads, and `check_and_select_kernel` is autotuned on an
+  input with every 64th lane converged, so its weight pass is timed and the chosen config no
+  longer varies between tune caches. The chosen select config sets the summation order of
+  `weights`, which can differ from before in the last float32 bits. Autotune cache entries
+  for the select kernel carry a new key, so it is retuned once.
+
 ### Fixed
 
 - `CheckMatrices.prune_decided_errors` (and `CheckMatrices.from_dem`, which calls it by

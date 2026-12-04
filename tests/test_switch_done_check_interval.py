@@ -69,3 +69,21 @@ def test_done_check_interval_rejects_zero() -> None:
         RelayBPDecoder(
             H_csr=H, error_priors=p, algo="relay", perf="throughput", done_check_interval=0
         )
+
+
+def test_done_check_interval_default_is_64() -> None:
+    """RelayBPDecoder and the adapter default to done_check_interval=64."""
+    from pelagos.adapter import RelayDecoder
+    from pelagos.decoder import RelayBPDecoder
+
+    H, p = _code()
+    dec = RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput")
+    assert dec._done_check_interval == 64
+    ad = RelayDecoder(
+        H,
+        msl_config={"error_priors": p, "gamma0": 0.1},
+        relay_config={"pre_iter": 5, "num_sets": 2, "set_max_iter": 5, "stop_nconv": 1},
+        data_type="float32",
+        backend_config={"perf": "throughput"},
+    )
+    assert ad._dec._done_check_interval == 64

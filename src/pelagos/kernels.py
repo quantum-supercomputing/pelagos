@@ -1376,6 +1376,7 @@ def v2c_and_gamma_btile_kernel(
     PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
     S=0,
     MSG_SLOT: tl.constexpr = False,
+    WRITE_LAM: tl.constexpr = True,
 ):
 # fmt: on
     """Variable-to-check + gamma mixing on [E,B] layout, vectorized across BTILE.
@@ -1472,8 +1473,8 @@ def v2c_and_gamma_btile_kernel(
         # Match Rust convergence rule Bit::from(posterior <= 0)
         tl.store(hard_dec + bs * V + j, (posterior_bj <= 0.0).to(tl.uint8), mask=mb)
 
-    # Store mixed lambda for next iteration (used in message computation)
-    tl.store(lam + bs * V + j, lam_mixed, mask=mb)
+    if WRITE_LAM:
+        tl.store(lam + bs * V + j, lam_mixed, mask=mb)
 
     # write muT for each edge lane (vectorized) using previous iteration beliefs
     tile = row_start
@@ -1522,6 +1523,7 @@ def v2c_and_gamma_vtile_kernel(
     par=0,
     C=0,
     SPARSE_PAR: tl.constexpr = False,
+    WRITE_LAM: tl.constexpr = True,
 ):
     """Variable-to-check + gamma mixing on [E,B] layout, tiled over VBLOCK variables x BTILE lanes.
 
@@ -1530,6 +1532,7 @@ def v2c_and_gamma_vtile_kernel(
     (vb, bt) covers variables vb*VBLOCK .. vb*VBLOCK+VBLOCK-1 and active-list positions
     bt*BTILE .. bt*BTILE+BTILE-1, and loops over edge slots up to the largest degree among its
     variables. Lanes with active == 0 are not read or written.
+    With WRITE_LAM False the mixed prior is not stored to lam.
     """
     vb = tl.program_id(axis=0)
     bt = tl.program_id(axis=1)
@@ -1584,7 +1587,8 @@ def v2c_and_gamma_vtile_kernel(
     tl.store(posterior_ratios + bv, posterior, mask=m2)
     if WRITE_HARD:
         tl.store(hard_dec + bv, (posterior <= 0.0).to(tl.uint8), mask=m2)
-    tl.store(lam + bv, lam_mixed, mask=m2)
+    if WRITE_LAM:
+        tl.store(lam + bv, lam_mixed, mask=m2)
 
     k = 0
     while k < max_deg:
