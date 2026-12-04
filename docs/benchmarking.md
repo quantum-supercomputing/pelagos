@@ -54,3 +54,43 @@ convergence, Wilson intervals for both LERs, iteration quantiles, the relative s
 mean iteration count and the fraction of shots with equal corrections. The comparison passes
 when it is conclusive (one decoder has at least `min_failures` failures), both p-values
 exceed `alpha` and the iteration shift is within `iter_mean_rel_tol`.
+
+## Continuous batching (refill)
+
+Without refill, a batch runs until its slowest shot finishes: converged lanes are frozen but
+the batch keeps iterating for the few that are still decoding. With `refill=True` the decoder
+keeps `refill_slots` shots in flight. Each slot has its own leg and iteration-in-leg counter;
+every `refill_interval` iterations (or earlier, when every running slot has reached the end
+of its leg) a boundary step on the host finishes the shots whose leg ended with `stop_nconv`
+solutions or after the last leg, writes their outputs at their shot's row, loads the next
+queued shots into the freed slots and starts the next leg of the other ended slots.
+
+```python
+dec = RelayBPDecoder(H, priors, refill=True, refill_slots=1000, refill_interval=8,
+                     v2c_kernel="vtile", tail_max_active=64, msg_layout="slot", c2v_msg="code")
+out = dec.decode(syndromes)          # all N shots in one call, N >> refill_slots
+print(dec.last_refill_stats)         # boundary_steps, mean_free_slots, idle_slot_iterations
+```
+
+Per-shot outputs are bitwise equal to decoding the same shots without refill in batches of
+`refill_slots` (the batch size fixes the autotuned select config, which sets the summation
+order of `weights`). Refill pays off when shots finish at very different times, so that a
+batch spends many iterations on a short tail of unconverged shots; when most shots run the
+same number of iterations there is no tail to recover and refill can be slower.
+
+Refill requires throughput mode, `algo="relay"`, one GPU, `pre_iter >= 1`,
+`gamma_draw="broadcast"`, flood-fill scheduling and a constant (or no) normalized min-sum
+alpha, and rejects `fast_max_unconverged_pct`, `recompact_frac > 0` and `overlap_select`.
+`decode` rejects `init_posterior`, `init_gamma`, `skip_relay_legs`, `pre_iter_override`,
+`return_last_posterior` and `prior_llr`.
+
+To compare refill with chunked decoding of the same shots, pass `--shots-per-call`, a
+multiple of `--B`: without refill each call decodes its shots in chunks of `--B`, with refill
+it passes them to one `decode`:
+
+```bash
+uv run python -m pelagos.bench.throughput --circuit <circuit> --name bb72_x --B 1000 \
+  --n-batches 3 --shots-per-call 10000 --out results.jsonl \
+  --relay-kwargs '{"refill": true, "refill_slots": 1000, "refill_interval": 8}'
+```
+
