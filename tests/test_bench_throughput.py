@@ -133,3 +133,17 @@ def test_own_memory_does_not_flag_busy() -> None:
     del hold
     assert mem_mb >= 2048
     assert foreign == 0
+
+
+def test_kernel_switches_pass_through_and_match(tmp_path: Path) -> None:
+    """v2c_kernel / tail_max_active reach the decoder and leave saved outcomes bitwise equal."""
+    from pelagos.bench.throughput import RELAY_DEFAULTS, build_decoder
+
+    for i, extra in enumerate(({}, {"v2c_kernel": "vtile", "tail_max_active": 16})):
+        spec = DecoderSpec(mode="relay", relay_kwargs={**RELAY_DEFAULTS, **extra})
+        run_benchmark(W18, spec, B=64, n_batches=2, seed=3, outputs_path=tmp_path / f"{i}.npz")
+    assert_bit_identical(dict(np.load(tmp_path / "0.npz")), dict(np.load(tmp_path / "1.npz")))
+
+    spec = DecoderSpec(mode="relay", relay_kwargs={**RELAY_DEFAULTS, "v2c_kernel": "bogus"})
+    with pytest.raises(ValueError, match="v2c_kernel"):
+        build_decoder(W18, spec)

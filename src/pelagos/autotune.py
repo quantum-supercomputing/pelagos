@@ -656,6 +656,51 @@ def build_v2c_btile_configs() -> list[triton.Config]:
     return _make_configs(space)
 
 
+def build_v2c_vtile_configs() -> list[triton.Config]:
+    """Configs for the variable-tiled V2C kernel (VBLOCK variables x BTILE lanes per program).
+
+    Environment overrides: RELAY_SWEEP_V2C_VT_VBLOCK, RELAY_SWEEP_V2C_VT_BTILE,
+    RELAY_SWEEP_V2C_VT_WARPS, RELAY_SWEEP_V2C_VT_STAGES. Configs with fewer tile elements
+    than 32 x num_warps are dropped.
+    """
+    vb = _parse_list("RELAY_SWEEP_V2C_VT_VBLOCK", [2, 4, 8, 16, 32])
+    bt = _parse_list("RELAY_SWEEP_V2C_VT_BTILE", [8, 16, 32, 64])
+    wp = _parse_list("RELAY_SWEEP_V2C_VT_WARPS", [1, 2, 4, 8, 16])
+    stg = _parse_list("RELAY_SWEEP_V2C_VT_STAGES", [1, 2])
+    space = {"VBLOCK": vb, "BTILE": bt, "num_warps": wp, "num_stages": stg}
+    return [
+        c
+        for c in _make_configs(space)
+        if int(c.kwargs["VBLOCK"]) * int(c.kwargs["BTILE"]) >= 32 * int(c.kwargs["num_warps"])
+    ]
+
+
+def build_c2v_tail_configs(block_size: int | None = None) -> list[triton.Config]:
+    """Configs for the C2V BTILE kernel when few lanes are active.
+
+    Args:
+        block_size: When set, every config uses this BLOCK_SIZE.
+
+    Environment overrides: RELAY_SWEEP_C2V_TAIL_BLOCK (ignored when block_size is set),
+    RELAY_SWEEP_C2V_TAIL_BTILE, RELAY_SWEEP_C2V_TAIL_WARPS, RELAY_SWEEP_C2V_TAIL_STAGES.
+    Configs with fewer tile elements than 32 x num_warps are dropped.
+    """
+    bs = (
+        [int(block_size)]
+        if block_size is not None
+        else _parse_list("RELAY_SWEEP_C2V_TAIL_BLOCK", [32, 64, 128, 256])
+    )
+    bt = _parse_list("RELAY_SWEEP_C2V_TAIL_BTILE", [2, 4, 8, 16, 32, 64])
+    wp = _parse_list("RELAY_SWEEP_C2V_TAIL_WARPS", [1, 2, 4, 8])
+    stg = _parse_list("RELAY_SWEEP_C2V_TAIL_STAGES", [1, 2])
+    space = {"BLOCK_SIZE": bs, "BTILE": bt, "num_warps": wp, "num_stages": stg}
+    return [
+        c
+        for c in _make_configs(space)
+        if int(c.kwargs["BLOCK_SIZE"]) * int(c.kwargs["BTILE"]) >= 32 * int(c.kwargs["num_warps"])
+    ]
+
+
 def build_check_select_configs() -> list[triton.Config]:
     """Build configs for the check_and_select kernel.
 

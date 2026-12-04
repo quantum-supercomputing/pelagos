@@ -273,6 +273,14 @@ class RelayDecoder:
             layered_block_seed=layered_block_seed,
             unconverged_correction=unconverged_correction,
             **process_options,
+            v2c_kernel=str(backend_config.get("v2c_kernel", "btile")),
+            tail_max_active=int(backend_config.get("tail_max_active", 0)),
+            done_check_interval=int(backend_config.get("done_check_interval", 1)),
+            msg_layout=str(backend_config.get("msg_layout", "lane")),
+            c2v_msg=str(backend_config.get("c2v_msg", "full")),
+            recompact_frac=float(backend_config.get("recompact_frac", 0.0)),
+            parity=str(backend_config.get("parity", "gather")),
+            overlap_select=bool(backend_config.get("overlap_select", False)),
         )
 
     def close(self):
