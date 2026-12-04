@@ -282,6 +282,9 @@ class RelayDecoder:
             parity=str(backend_config.get("parity", "gather")),
             mu_dtype=str(backend_config.get("mu_dtype", "same")),
             overlap_select=bool(backend_config.get("overlap_select", False)),
+            refill=bool(backend_config.get("refill", False)),
+            refill_slots=int(backend_config.get("refill_slots", 1000)),
+            refill_interval=int(backend_config.get("refill_interval", 8)),
         )
 
     def close(self):

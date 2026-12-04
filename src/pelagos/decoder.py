@@ -318,6 +318,9 @@ class RelayBPDecoder:
         parity: str = "gather",
         mu_dtype: str = "same",
         overlap_select: bool = False,
+        refill: bool = False,
+        refill_slots: int = 1000,
+        refill_interval: int = 8,
     ):
         """Initialize Relay-BP decoder.
 
@@ -409,13 +412,25 @@ class RelayBPDecoder:
                 launch the next iteration's c2v kernel before they finish (except before a
                 host read of the all-done flag). v2c waits for the previous freeze. Results
                 are bitwise equal to overlap_select=False.
+            refill: When True, decode keeps a fixed number of shots in flight and starts
+                the next shot in a slot as soon as its shot finishes. Requires
+                perf="throughput", algo="relay", pre_iter >= 1, one GPU,
+                gamma_draw="broadcast", flood-fill scheduling, a constant or absent
+                normalized_min_sum_alpha, overlap_select=False, recompact_frac=0 and
+                fast_max_unconverged_pct=None. decode then rejects init_posterior,
+                init_gamma, skip_relay_legs, pre_iter_override, return_last_posterior and
+                prior_llr. Per-shot outputs are bitwise equal to refill=False.
+                Default False.
+            refill_slots: Number of shots in flight when refill=True (>= 1).
+            refill_interval: Iterations between slot-refill steps when refill=True (>= 1).
 
         Raises:
             ValueError: If unconverged_correction is not one of UNCONVERGED_CORRECTIONS, or
                 v2c_kernel is not "btile" or "vtile", tail_max_active < 0, or
                 done_check_interval < 1, or msg_layout is not "lane" or "slot", or is "slot"
                 with layered scheduling or perf="default", or c2v_msg is not "full" or
-                "code", or is "code" without v2c_kernel="vtile" or with layered scheduling.
+                "code", or is "code" without v2c_kernel="vtile" or with layered scheduling,
+                or refill=True with an unsupported option (see ``refill``).
         """
         if c2v_msg not in ("full", "code"):
             raise ValueError(f"c2v_msg must be 'full' or 'code' (got {c2v_msg!r})")
@@ -875,6 +890,13 @@ class RelayBPDecoder:
 
 
 
+
+        self.refill = bool(refill)
+        self.refill_slots = int(refill_slots)
+        self.refill_interval = int(refill_interval)
+        self.last_refill_stats: Dict[str, float] = {}
+        if self.refill:
+            self._validate_refill_options(fast_max_unconverged_pct)
 
         # Performance configuration (fallback values, overridden by autotuning)
         self.cfg = PerfCfg(
@@ -1466,12 +1488,36 @@ class RelayBPDecoder:
         old_pos = torch.nonzero(keep).squeeze(1)
         new_idx = active_idx.index_select(0, old_pos).contiguous()
         if self._msg_slot:
-            s_old = self._msg_stride(B, B_active)
-            s_new = self._msg_stride(B, n)
-            flat = tensors["muT"].view(-1)
-            moved = flat[: self.E * s_old].view(self.E, s_old).index_select(1, old_pos)
-            flat[: self.E * s_new].view(self.E, s_new)[:, :n].copy_(moved)
+            self._move_slot_messages(tensors, B, old_pos, B_active, n)
         return new_idx, n
+
+    def _move_slot_messages(
+        self,
+        tensors: Dict,
+        B: int,
+        old_pos: torch.Tensor,
+        n_old: int,
+        n_new: int,
+    ) -> None:
+        """Move slot-layout variable-to-check messages to the front of a new active list.
+
+        Reads the muT columns at positions ``old_pos`` of the layout for an active list of
+        ``n_old`` lanes and writes them to positions 0 .. len(old_pos) - 1 of the layout for
+        an active list of ``n_new`` lanes.
+
+        Args:
+            tensors: Device tensors dictionary.
+            B: Batch size.
+            old_pos: [n] int64 positions in the old active list, n <= n_new.
+            n_old: Length of the old active list.
+            n_new: Length of the new active list.
+        """
+        n = int(old_pos.numel())
+        s_old = self._msg_stride(B, n_old)
+        s_new = self._msg_stride(B, n_new)
+        flat = tensors["muT"].view(-1)
+        moved = flat[: self.E * s_old].view(self.E, s_old).index_select(1, old_pos)
+        flat[: self.E * s_new].view(self.E, s_new)[:, :n].copy_(moved)
 
     def _code_kwargs(self, tensors: Dict, graph: "CSRGraph", with_edge_chk: bool) -> Dict:
         """Extra kernel arguments for c2v_msg="code", mu_dtype and parity ({} when all off).
@@ -2027,6 +2073,44 @@ class RelayBPDecoder:
 
 
 
+    def _reset_lanes(
+        self,
+        tensors: Dict,
+        lanes: torch.Tensor,
+        syndromes_rows: torch.Tensor,
+        log_prior_ratios: torch.Tensor,
+        gamma0_row: torch.Tensor,
+    ) -> None:
+        """Set the per-lane state of ``lanes`` to the state a new decode starts a lane with.
+
+        Covers syndrome, beliefs, gamma, counters and solution tracking. Messages are not
+        set (see ``_launch_init_messages_with_priors_EB``).
+
+        The fields set here must match those set by ``refill_start_kernel`` for a shot load
+        (``pelagos.kernels_refill``).
+
+        Args:
+            tensors: Device tensors dictionary (throughput mode, ``first_iter``,
+                ``iter_counter`` and ``active`` allocated).
+            lanes: [n] int64 lane indices.
+            syndromes_rows: [n, C] uint8 syndromes of the lanes.
+            log_prior_ratios: [1, V] log prior ratios.
+            gamma0_row: [V] gamma of the pre-iterations.
+        """
+        tensors["active"].index_fill_(0, lanes, 1)
+        tensors["first_iter"].index_fill_(0, lanes, -1)
+        tensors["iter_counter"].index_fill_(0, lanes, 0)
+        tensors["syndrome"][lanes] = syndromes_rows
+        tensors["lambda_"][lanes] = log_prior_ratios
+        tensors["posterior_ratios"][lanes] = log_prior_ratios
+        tensors["gamma"][lanes] = gamma0_row
+        for key in ("hard_dec", "best_errors", "first_leg_hard_dec", "check_ok"):
+            tensors[key].index_fill_(0, lanes, 0)
+        tensors["best_weights"].index_fill_(0, lanes, float("inf"))
+        tensors["found_count"].index_fill_(0, lanes, 0)
+        tensors["valid_solutions"].index_fill_(0, lanes, 0)
+        tensors["sought_solutions"].index_fill_(0, lanes, 1)
+
     def _get_active_count_from_blocks(self, tensors: Dict, B: int, gpu_idx: int) -> torch.Tensor:
         """Get active count by summing block_counts (avoids separate count kernel).
 
@@ -2345,7 +2429,9 @@ class RelayBPDecoder:
         log_prior_ratios: Optional[torch.Tensor] = None,
         gpu_idx: int = 0,
         prior_batched: bool = False,
-    ):
+        pos_offset: int = 0,
+        list_len: Optional[int] = None,
+    ) -> None:
         """Launch initialization kernel for throughput mode: nu=zero, mu=priors (Rust-compatible).
 
         This matches Rust's initialization:
@@ -2363,12 +2449,20 @@ class RelayBPDecoder:
             graph: CSRGraph instance (defaults to self.graphs[gpu_idx])
             log_prior_ratios: [1, V] log prior ratios tensor (defaults to self.log_prior_ratios_per_gpu[gpu_idx])
             gpu_idx: GPU index (for device string)
+            pos_offset: With slot layout, position in the active list of the first lane of
+                active_idx (the lanes occupy positions pos_offset .. pos_offset + B_active - 1).
+                Ignored with lane layout. Requires B_active < B when non-zero.
+            list_len: Length of the active list that sets the slot-layout stride (defaults
+                to B_active).
         """
         if graph is None:
             graph = self.graphs[gpu_idx]
         if log_prior_ratios is None:
             log_prior_ratios = self.log_prior_ratios_per_gpu[gpu_idx]
         device_str = self._device_strs[self.device_ids[gpu_idx]]
+        if self._msg_slot and pos_offset:
+            muT = muT.view(-1)[pos_offset:]
+            nuT = nuT.view(-1)[pos_offset:]
 
         prior_arg = log_prior_ratios if prior_batched else log_prior_ratios.squeeze(0)
 
@@ -2402,7 +2496,7 @@ class RelayBPDecoder:
                 dtype_enum=dtype_enum,
                 BLOCK=1024,
                 PRIOR_BATCHED=prior_batched,
-                S=self._msg_stride(B, B_active),
+                S=self._msg_stride(B, B_active if list_len is None else list_len),
                 MSG_SLOT=self._msg_slot,
                 MU16=self._mu16,
                 num_warps=num_warps,
@@ -2861,6 +2955,23 @@ class RelayBPDecoder:
         if syndromes.shape[1] != self.C:
             raise ValueError(f"Expected {self.C} syndrome bits, got {syndromes.shape[1]}")
 
+        if self.refill:
+            for name, used in (
+                ("init_posterior", init_posterior is not None),
+                ("init_gamma", init_gamma is not None),
+                ("skip_relay_legs", skip_relay_legs),
+                ("pre_iter_override", pre_iter_override is not None),
+                ("return_last_posterior", return_last_posterior),
+                ("prior_llr", prior_llr is not None),
+            ):
+                if used:
+                    raise ValueError(f"refill=True does not support decode option {name}")
+            if B > 0:
+                from .refill import decode_refill
+
+                return decode_refill(self, syndromes)
+            self.last_refill_stats = {}
+
         # Validate the advanced kwargs.
         advanced_args_used = (
             init_posterior is not None
@@ -2944,6 +3055,39 @@ class RelayBPDecoder:
             batch_splits = self._split_batch(B, self.num_gpus)
             results = self._decode_parallel(batch_splits, syndromes)
             return self._gather_results(results, B, batch_splits)
+
+    def _validate_refill_options(self, fast_max_unconverged_pct: Optional[float]) -> None:
+        """Check that the constructor options are supported with refill=True.
+
+        Args:
+            fast_max_unconverged_pct: The constructor value of fast_max_unconverged_pct.
+
+        Raises:
+            ValueError: If fast_max_unconverged_pct is not None, gamma_draw is not "broadcast",
+                perf is not "throughput", algo is not "relay", more than one GPU is used,
+                normalized_min_sum_alpha is 0 (alpha schedule), scheduling is not
+                "flood-fill", recompact_frac > 0, overlap_select is set, pre_iter < 1,
+                set_max_iter < 1 with num_sets > 0, refill_slots < 1 or refill_interval < 1.
+                The message names the option.
+        """
+        checks = [
+            ("fast_max_unconverged_pct", fast_max_unconverged_pct is not None),
+            ("gamma_draw", self.gamma_draw != "broadcast"),
+            ("perf", self.perf != "throughput"),
+            ("algo", self.algo != "relay"),
+            ("device", self.num_gpus > 1),
+            ("normalized_min_sum_alpha", self.normalized_min_sum_alpha == 0),
+            ("scheduling", self.scheduling != "flood-fill"),
+            ("recompact_frac", self._recompact_frac > 0.0),
+            ("overlap_select", self._overlap),
+            ("pre_iter", not self.pre_iter or self.pre_iter < 1),
+            ("set_max_iter", self.num_sets > 0 and self.set_max_iter < 1),
+            ("refill_slots", self.refill_slots < 1),
+            ("refill_interval", self.refill_interval < 1),
+        ]
+        for name, bad in checks:
+            if bad:
+                raise ValueError(f"refill=True does not support this value of {name}")
 
     def _split_batch(self, B: int, num_gpus: int) -> List[Tuple[int, int]]:
         """Split batch into roughly equal chunks across GPUs.

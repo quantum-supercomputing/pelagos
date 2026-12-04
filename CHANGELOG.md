@@ -36,6 +36,14 @@ All notable changes to Pelagos are documented in this file. The format is based 
   saturated to +-60000, and converted to fp32 when loaded; all arithmetic stays fp32. Outputs
   are not bitwise equal to fp32 storage, because of the rounding and saturation of those
   messages.
+- Opt-in continuous batching for `RelayBPDecoder` (`refill=True`, also in `RelayDecoder`'s
+  `backend_config`): `refill_slots` lane slots decode all shots of one `decode` call, and a
+  slot whose shot finishes loads the next queued shot at the next boundary step (every
+  `refill_interval` iterations). Per-shot outputs are bitwise equal to the decoder without
+  refill at a batch size of `refill_slots`. Single GPU, throughput mode; unsupported options
+  raise `ValueError`. `python -m pelagos.bench.throughput` gains `--shots-per-call` to compare
+  refill against chunked decoding of the same shots. See
+  [docs/benchmarking.md](docs/benchmarking.md#continuous-batching-refill).
 
 ### Changed
 

@@ -147,3 +147,49 @@ def test_kernel_switches_pass_through_and_match(tmp_path: Path) -> None:
     spec = DecoderSpec(mode="relay", relay_kwargs={**RELAY_DEFAULTS, "v2c_kernel": "bogus"})
     with pytest.raises(ValueError, match="v2c_kernel"):
         build_decoder(W18, spec)
+
+
+def test_shots_per_call_same_outputs(tmp_path: Path) -> None:
+    """shots_per_call = 2 * B decodes the same shots as single batches, in shot order.
+
+    The warm-up call consumes two batches, so the calls cover batches 2 to 5 of the stream.
+    """
+    run_benchmark(
+        W18, DecoderSpec(mode="relay"), B=64, n_batches=5, seed=3, outputs_path=tmp_path / "a.npz"
+    )
+    r = run_benchmark(
+        W18,
+        DecoderSpec(mode="relay"),
+        B=64,
+        n_batches=2,
+        seed=3,
+        shots_per_call=128,
+        outputs_path=tmp_path / "b.npz",
+    )
+    assert r.n_shots == 256 and r.n_batches == 2 and r.shots_per_call == 128
+    a = {k: v[64:] for k, v in np.load(tmp_path / "a.npz").items()}
+    assert_bit_identical(a, dict(np.load(tmp_path / "b.npz")))
+
+
+def test_shots_per_call_refill_stats(tmp_path: Path) -> None:
+    """A refill run decodes each call at once, matches the chunked baseline and records stats."""
+    from pelagos.bench.throughput import RELAY_DEFAULTS
+
+    kw = {"B": 64, "seed": 3, "n_batches": 2, "shots_per_call": 128}
+    r0 = run_benchmark(W18, DecoderSpec(mode="relay"), outputs_path=tmp_path / "a.npz", **kw)
+    assert r0.refill_stats == []
+    spec = DecoderSpec(
+        mode="relay",
+        relay_kwargs={
+            **RELAY_DEFAULTS,
+            "refill": True,
+            "refill_slots": 64,
+            "refill_interval": 4,
+        },
+    )
+    r = run_benchmark(W18, spec, outputs_path=tmp_path / "b.npz", **kw)
+    assert len(r.refill_stats) == 2
+    assert set(r.refill_stats[0]) >= {"boundary_steps", "mean_free_slots", "idle_slot_iterations"}
+    assert_bit_identical(dict(np.load(tmp_path / "a.npz")), dict(np.load(tmp_path / "b.npz")))
+    with pytest.raises(ValueError, match="multiple"):
+        run_benchmark(W18, DecoderSpec(mode="relay"), B=64, n_batches=1, seed=3, shots_per_call=100)
