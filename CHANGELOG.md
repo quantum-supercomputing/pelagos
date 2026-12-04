@@ -16,6 +16,13 @@ All notable changes to Pelagos are documented in this file. The format is based 
   returned through shared memory. The default backend and the decoding kernels are unchanged.
   See [docs/process-backend.md](docs/process-backend.md).
 
+### Changed
+
+- `RelayDecoder.decode_detailed_batch_from_syndromes` computes `decoding_quality` for all
+  shots of a batch in one float64 matrix-vector product on the device of the decodings,
+  instead of one `np.dot` per shot on the host. Decodings and all other fields are unchanged;
+  `decoding_quality` can differ from the per-shot sum in the last float64 bits.
+
 ### Fixed
 
 - `CheckMatrices.prune_decided_errors` (and `CheckMatrices.from_dem`, which calls it by
