@@ -37,6 +37,39 @@ except Exception:
 from .decoder import RelayBPDecoder as TritonDecoder
 
 
+# Upper bound on the float64 copy of a row block made by _decoding_weights.
+_WEIGHTS_BLOCK_BYTES = 256 * 1024**2
+
+
+def _decoding_weights(
+    errors: torch.Tensor,
+    log_prior_ratios: np.ndarray,
+    block_bytes: int = _WEIGHTS_BLOCK_BYTES,
+) -> np.ndarray:
+    """Return the log-prior-ratio weight of every row of ``errors``.
+
+    Computes ``errors[i] @ log_prior_ratios`` in float64 on the device of ``errors``,
+    a block of rows at a time so that the float64 copy of a block stays within
+    ``block_bytes``. The result equals ``np.dot(errors[i].astype(np.float64),
+    log_prior_ratios)`` up to float64 rounding, which depends on summation order.
+
+    Args:
+        errors: [B, V] decodings (0/1 entries), on any device.
+        log_prior_ratios: [V] float64 weights.
+        block_bytes: Maximum size of the float64 copy of one block of rows.
+
+    Returns:
+        [B] float64 weights on the host.
+    """
+    B, V = errors.shape
+    w = torch.from_numpy(np.asarray(log_prior_ratios, dtype=np.float64)).to(errors.device)
+    out = torch.empty(B, dtype=torch.float64, device=errors.device)
+    rows = max(1, block_bytes // max(1, 8 * V))
+    for start in range(0, B, rows):
+        out[start : start + rows] = errors[start : start + rows].to(torch.float64) @ w
+    return out.cpu().numpy()
+
+
 @dataclass
 class DecodeResult:
     """Result container for decoding with detailed statistics.
@@ -487,16 +520,14 @@ class RelayDecoder:
         # Transfer decoded errors to CPU and recompute quality
         all_bits = errors.cpu().numpy()  # (B, V) int8
         all_iters = iters.cpu().numpy()
-        wj_np = self.log_prior_ratios()  # (N,) float64
-
+        all_weights = _decoding_weights(errors, self.log_prior_ratios())  # (B,) float64
 
         results: List[DecodeResult] = []
         for i in range(B):
             bits_np = all_bits[i]
             success = bool(success_mask[i])
             iterations = int(all_iters[i])
-            # Recompute quality
-            dq = float(np.dot(bits_np.astype(np.float64), wj_np)) if success else float("inf")
+            dq = float(all_weights[i]) if success else float("inf")
             result = DecodeResult(
                 decoding=bits_np,
                 success=success,
