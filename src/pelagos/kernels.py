@@ -1196,7 +1196,8 @@ def c2v_min_sum_btile_kernel(
     if S > 0:
         ms = S
     if MSG_SLOT:
-        mc = pos
+        # Masked-out positions get slot 0, so no address leaves the buffer.
+        mc = tl.where(mpos, pos, 0)
     else:
         mc = bs
 
@@ -1389,7 +1390,8 @@ def v2c_and_gamma_btile_kernel(
     if S > 0:
         ms = S
     if MSG_SLOT:
-        mc = pos
+        # Masked-out positions get slot 0, so no address leaves the buffer.
+        mc = tl.where(mpos, pos, 0)
     else:
         mc = bs
 
@@ -1507,7 +1509,8 @@ def v2c_and_gamma_vtile_kernel(
     if S > 0:
         ms = S
     if MSG_SLOT:
-        mc = pos
+        # Masked-out positions get slot 0, so no address leaves the buffer.
+        mc = tl.where(mpos, pos, 0)
     else:
         mc = bs
     m2 = mj[:, None] & mb[None, :]
