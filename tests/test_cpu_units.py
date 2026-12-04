@@ -125,6 +125,79 @@ def test_check_matrices_reproduce_sampled_syndromes_and_observables():
     np.testing.assert_array_equal(((O @ e) % 2).T.astype(bool), obs)
 
 
+def _load_check_matrices_class():
+    pytest.importorskip("beliefmatching", reason="install the 'stim' extra")
+    from pelagos.stim.sinter.check_matrices import CheckMatrices
+
+    return CheckMatrices
+
+
+def test_prune_decided_errors_biases_use_their_own_matrix():
+    CheckMatrices = _load_check_matrices_class()
+    from scipy.sparse import csc_matrix
+
+    # e0 -> D0, e1 (always) -> D0 D1 L0, e2 -> D1, e3 (always) -> D1 L1, e4 (never) -> D0.
+    H = csc_matrix(np.array([[1, 1, 0, 0, 1], [0, 1, 1, 1, 0]], dtype=np.uint8))
+    O = csc_matrix(np.array([[0, 1, 0, 0, 0], [0, 0, 0, 1, 0]], dtype=np.uint8))
+    priors = np.array([0.01, 1.0, 0.01, 1.0, 0.0])
+
+    out = CheckMatrices(H, O, priors).prune_decided_errors(threshold=0.0)
+
+    assert out.syndrome_bias.shape == (2,) and out.observables_bias.shape == (2,)
+    assert out.syndrome_bias.dtype == np.uint8 and out.observables_bias.dtype == np.uint8
+    np.testing.assert_array_equal(out.syndrome_bias, [1, 0])
+    np.testing.assert_array_equal(out.observables_bias, [1, 1])
+    np.testing.assert_array_equal(out.error_priors, [0.01, 0.01])
+    np.testing.assert_array_equal(out.check_matrix.toarray(), [[1, 0], [0, 1]])
+    np.testing.assert_array_equal(out.observables_matrix.toarray(), [[0, 0], [0, 0]])
+
+
+def test_prune_decided_errors_without_certain_mechanisms_has_no_bias():
+    CheckMatrices = _load_check_matrices_class()
+    from scipy.sparse import csc_matrix
+
+    H = csc_matrix(np.array([[1, 0], [1, 1]], dtype=np.uint8))
+    O = csc_matrix(np.array([[1, 0]], dtype=np.uint8))
+    out = CheckMatrices(H, O, np.array([0.1, 0.2])).prune_decided_errors()
+    assert out.syndrome_bias is None and out.observables_bias is None
+    assert out.check_matrix.shape == (2, 2)
+
+
+def test_from_dem_biases_reproduce_sampled_shots():
+    stim = pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
+    CheckMatrices = _load_check_matrices_class()
+
+    # Qubit 0 always flips (D0, L0); qubit 1 flips with p = 0.1 (D1, L1).
+    circuit = stim.Circuit(
+        """
+        R 0 1
+        X_ERROR(1) 0
+        X_ERROR(0.1) 1
+        M 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-1]
+        """
+    )
+    dem = circuit.detector_error_model()
+    cm = CheckMatrices.from_dem(dem)
+    np.testing.assert_array_equal(cm.syndrome_bias, [1, 0])
+    np.testing.assert_array_equal(cm.observables_bias, [1, 0])
+
+    # After removing the always-on flip, only qubit 1's mechanism remains: it is the one
+    # kept column, and every sampled shot is explained by it plus the biases.
+    assert cm.check_matrix.shape == (2, 1)
+    np.testing.assert_array_equal(cm.check_matrix.toarray(), [[0], [1]])
+    np.testing.assert_array_equal(cm.observables_matrix.toarray(), [[0], [1]])
+    det, obs = circuit.compile_detector_sampler(seed=0).sample(200, separate_observables=True)
+    residual_det = det.astype(np.uint8) ^ cm.syndrome_bias
+    residual_obs = obs.astype(np.uint8) ^ cm.observables_bias
+    np.testing.assert_array_equal(residual_det[:, 0], 0)
+    np.testing.assert_array_equal(residual_obs[:, 0], 0)
+    np.testing.assert_array_equal(residual_det[:, 1], residual_obs[:, 1])
+
+
 def test_bundled_circuits_load():
     stim = pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
     paths = sorted(CIRCUIT_DIR.glob("*.stim.gz"))
