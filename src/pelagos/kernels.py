@@ -917,6 +917,7 @@ def init_messages_with_priors_EB_kernel(
     PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
     S=0,
     MSG_SLOT: tl.constexpr = False,
+    MU16: tl.constexpr = False,
 ):
 # fmt: on
     """Initialize messages: nu to zero, mu to prior values (throughput [E,B] layout).
@@ -975,7 +976,7 @@ def init_messages_with_priors_EB_kernel(
             prior = tl.load(log_prior_ratios + j, mask=m, other=0.0)
 
         # Store with appropriate dtype based on dtype_enum (compile-time optimized)
-        if dtype_enum == 0:  # fp16
+        if MU16 or dtype_enum == 0:  # fp16
             tl.store(muT + linear_offs, prior.to(tl.float16), mask=m)
         elif dtype_enum == 2:  # fp64
             tl.store(muT + linear_offs, prior.to(tl.float64), mask=m)
@@ -1000,7 +1001,7 @@ def init_messages_with_priors_EB_kernel(
             prior = tl.load(log_prior_ratios + j, mask=m, other=0.0)
 
         # Store with appropriate dtype based on dtype_enum (compile-time optimized)
-        if dtype_enum == 0:  # fp16
+        if MU16 or dtype_enum == 0:  # fp16
             tl.store(muT + offs, prior.to(tl.float16), mask=m)
         elif dtype_enum == 2:  # fp64
             tl.store(muT + offs, prior.to(tl.float64), mask=m)
@@ -1194,6 +1195,7 @@ def c2v_min_sum_btile_kernel(
     CODE: tl.constexpr = False,
     par=0,
     SPARSE_PAR: tl.constexpr = False,
+    MU16: tl.constexpr = False,
 ):
 # fmt: on
     """Check-to-variable min-sum over [E,B] layout, vectorized across BTILE batch lanes.
@@ -1263,6 +1265,8 @@ def c2v_min_sum_btile_kernel(
         evec = tl.load(chk_edges + offs, mask=mrow, other=0)
         mask2d = (mrow[:, None]) & (mb[None, :])
         mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+        if MU16:
+            mu_tile = mu_tile.to(tl.float32)
         min1, min2, cnt1, neg_parity = _c2v_tile_stats(
             mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
         )
@@ -1299,6 +1303,8 @@ def c2v_min_sum_btile_kernel(
                 mu_tile = tl.load(
                     muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
                 )  # [BLOCK_SIZE, BTILE]
+                if MU16:
+                    mu_tile = mu_tile.to(tl.float32)
             min1, min2, cnt1, neg_parity = _c2v_tile_stats(
                 mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
             )
@@ -1327,6 +1333,8 @@ def c2v_min_sum_btile_kernel(
                 mu_tile = L_tile - nu_old
             else:
                 mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+                if MU16:
+                    mu_tile = mu_tile.to(tl.float32)
             if CODE:
                 code = _c2v_tile_code(mu_tile, mask2d, min1, cnt1)
                 tl.store(nuc + (evec[:, None]) * ms + mc[None, :], code, mask=mask2d)
@@ -1523,6 +1531,7 @@ def v2c_and_gamma_vtile_kernel(
     par=0,
     C=0,
     SPARSE_PAR: tl.constexpr = False,
+    MU16: tl.constexpr = False,
     WRITE_LAM: tl.constexpr = True,
 ):
     """Variable-to-check + gamma mixing on [E,B] layout, tiled over VBLOCK variables x BTILE lanes.
@@ -1600,7 +1609,13 @@ def v2c_and_gamma_vtile_kernel(
         else:
             nu = tl.load(nuT + e[:, None] * ms + mc[None, :], mask=m, other=0.0)
         mu = lam_mixed + (sum_nu - nu)
-        tl.store(muT + e[:, None] * ms + mc[None, :], mu, mask=m)
+        if MU16:
+            # Saturate to the fp16 range: |mu| can grow far beyond 65504 on shots that do
+            # not converge, and an fp16 inf would spread through the graph.
+            mu_sat = tl.minimum(tl.maximum(mu, -60000.0), 60000.0)
+            tl.store(muT + e[:, None] * ms + mc[None, :], mu_sat.to(tl.float16), mask=m)
+        else:
+            tl.store(muT + e[:, None] * ms + mc[None, :], mu, mask=m)
         if SPARSE_PAR:
             # Each variable with hard decision 1 flips the parity of its checks.
             cidx = tl.load(edge_chk + e, mask=mk, other=0)

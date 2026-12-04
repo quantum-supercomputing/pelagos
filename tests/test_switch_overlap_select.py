@@ -62,8 +62,10 @@ def test_overlap_identical(layout: str, B: int) -> None:
 
 
 def test_overlap_identical_all_switches() -> None:
-    """The overlap combines with tail, code messages and recompaction."""
+    """The overlap combines with tail, code messages, fp16 mu and recompaction."""
     kw = {"msg_layout": "slot", "c2v_msg": "code", "tail_max_active": 16, "recompact_frac": 0.5}
+    assert_bit_identical(_relay(False, 256, **kw), _relay(True, 256, **kw))
+    kw["mu_dtype"] = "float16"
     assert_bit_identical(_relay(False, 256, **kw), _relay(True, 256, **kw))
 
 
