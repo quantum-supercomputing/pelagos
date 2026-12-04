@@ -311,7 +311,7 @@ class RelayBPDecoder:
         unconverged_correction: str = "first_leg",
         v2c_kernel: str = "btile",
         tail_max_active: int = 0,
-        done_check_interval: int = 1,
+        done_check_interval: int = 64,
         msg_layout: str = "lane",
         c2v_msg: str = "full",
         recompact_frac: float = 0.0,
@@ -378,8 +378,8 @@ class RelayBPDecoder:
                 equal to tail_max_active=0.
             done_check_interval: In throughput mode, the host reads the all-lanes-done flag
                 after every done_check_interval-th iteration of a leg and after its last
-                iteration. Iterations after all lanes are done leave every lane unchanged, so
-                results are bitwise equal for every value >= 1.
+                iteration (default 64). Iterations after all lanes are done leave every lane
+                unchanged, so results are bitwise equal for every value >= 1.
             msg_layout: Column of a lane's messages in the [E, *] message buffers (throughput
                 mode, flood-fill). "lane" (default) uses the lane index with row stride B.
                 "slot" uses the lane's position in the leg's active list with row stride
@@ -1012,6 +1012,17 @@ class RelayBPDecoder:
             "max_intra_block_overlap": int(max_intra),
         }
 
+    @staticmethod
+    def _select_bench_check_ok(tensors: Dict) -> torch.Tensor:
+        """check_ok input for tuning check_and_select_kernel.
+
+        A [B, C] uint8 tensor with all checks satisfied for lanes b with b % 64 == 0 and none
+        for the others, so the benchmark includes the weight pass over V on a few lanes.
+        """
+        ok = torch.zeros_like(tensors["check_ok"])
+        ok[::64] = 1
+        return ok
+
     def _get_tuned_meta(
         self,
         *,
@@ -1243,6 +1254,7 @@ class RelayBPDecoder:
                 V=self.V,
                 E=self.E,
                 WRITE_HARD=True,
+                WRITE_LAM=False,
                 dtype_enum=self._dtype_enum,
                 block_vars=(
                     graph.var_edges[:1] if graph.var_edges.shape[0] > 0 else graph.var_ptr[:1]
@@ -1300,6 +1312,7 @@ class RelayBPDecoder:
                     V=self.V,
                     E=self.E,
                     WRITE_HARD=True,
+                    WRITE_LAM=False,
                     dtype_enum=self._dtype_enum,
                 ),
                 number=20,
@@ -1359,6 +1372,7 @@ class RelayBPDecoder:
             "V": self.V,
             "dtype": self.dtype_str,
             "sparsity_hash": graph.sparsity_hash,
+            "bench": "conv64",
         }
 
         saved = self._get_tuned_meta(
@@ -1368,7 +1382,7 @@ class RelayBPDecoder:
             kernel=check_and_select_kernel,
             grid=(B,),
             args=(
-                tensors["check_ok"],
+                self._select_bench_check_ok(tensors),
                 tensors["posterior_ratios"],
                 tensors["hard_dec"],
                 wj_gpu,
@@ -1597,6 +1611,7 @@ class RelayBPDecoder:
                 V=self.V,
                 E=self.E,
                 WRITE_HARD=True,
+                WRITE_LAM=False,
                 dtype_enum=self._dtype_enum,
             ),
             number=20,
@@ -1755,6 +1770,7 @@ class RelayBPDecoder:
             "V": self.V,
             "dtype": self.dtype_str,
             "sparsity_hash": graph.sparsity_hash,
+            "bench": "conv64",
         }
 
         saved = self._get_tuned_meta(
@@ -1764,7 +1780,7 @@ class RelayBPDecoder:
             kernel=check_and_select_kernel,
             grid=(B,),
             args=(
-                tensors["check_ok"],
+                self._select_bench_check_ok(tensors),
                 tensors["posterior_ratios"],
                 tensors["hard_dec"],
                 wj_gpu,
@@ -2526,6 +2542,7 @@ class RelayBPDecoder:
                 VBLOCK=vb,
                 BTILE=vbt,
                 WRITE_HARD=write_hard,
+                WRITE_LAM=False,
                 PRIOR_BATCHED=prior_batched,
                 S=self._msg_stride(B, B_active),
                 MSG_SLOT=self._msg_slot,
@@ -2555,6 +2572,7 @@ class RelayBPDecoder:
             BLOCK_SIZE=self._rc_v2c_block,
             BTILE=btile,
             WRITE_HARD=write_hard,
+            WRITE_LAM=False,
             block_vars=block_vars_actual,
             block_var_ptr=block_var_ptr_actual,
             block_idx=block_idx_actual,
@@ -3640,6 +3658,7 @@ class RelayBPDecoder:
             "V": self.V,
             "dtype": self.dtype_str,
             "sparsity_hash": graph.sparsity_hash,
+            "bench": "conv64",
         }
         select_saved = self._get_tuned_meta(
             kernel_name="check_and_select_kernel",
@@ -3648,7 +3667,7 @@ class RelayBPDecoder:
             kernel=check_and_select_kernel,
             grid=select_grid,
             args=(
-                tensors["check_ok"],
+                self._select_bench_check_ok(tensors),
                 tensors["posterior_ratios"],
                 tensors["hard_dec"],
                 wj_gpu,

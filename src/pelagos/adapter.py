@@ -275,7 +275,7 @@ class RelayDecoder:
             **process_options,
             v2c_kernel=str(backend_config.get("v2c_kernel", "btile")),
             tail_max_active=int(backend_config.get("tail_max_active", 0)),
-            done_check_interval=int(backend_config.get("done_check_interval", 1)),
+            done_check_interval=int(backend_config.get("done_check_interval", 64)),
             msg_layout=str(backend_config.get("msg_layout", "lane")),
             c2v_msg=str(backend_config.get("c2v_msg", "full")),
             recompact_frac=float(backend_config.get("recompact_frac", 0.0)),
