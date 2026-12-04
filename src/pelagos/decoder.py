@@ -316,6 +316,7 @@ class RelayBPDecoder:
         c2v_msg: str = "full",
         recompact_frac: float = 0.0,
         parity: str = "gather",
+        mu_dtype: str = "same",
         overlap_select: bool = False,
     ):
         """Initialize Relay-BP decoder.
@@ -398,6 +399,11 @@ class RelayBPDecoder:
                 flood-fill, v2c_kernel="vtile"). "gather" (default) sums each check's hard
                 decisions. "sparse" clears a [B, C] parity buffer in c2v and flips it in v2c
                 for every variable with hard decision 1. Both give bitwise equal results.
+            mu_dtype: Storage of variable-to-check messages. "same" (default) uses data_type.
+                "float16" (with c2v_msg="code" and data_type="float32") stores them in fp16,
+                saturated to [-60000, 60000]; they are converted to fp32 when loaded and all
+                arithmetic stays fp32. Results differ from "same" by the rounding and the
+                saturation of those messages.
             overlap_select: In throughput mode with flood-fill scheduling, run each
                 iteration's parity, select and freeze kernels on a second CUDA stream, and
                 launch the next iteration's c2v kernel before they finish (except before a
@@ -436,6 +442,11 @@ class RelayBPDecoder:
                 "parity='sparse' requires v2c_kernel='vtile', perf='throughput' and flood-fill"
             )
         self._sparse_par = parity == "sparse"
+        if mu_dtype not in ("same", "float16"):
+            raise ValueError(f"mu_dtype must be 'same' or 'float16' (got {mu_dtype!r})")
+        if mu_dtype == "float16" and (c2v_msg != "code" or data_type != "float32"):
+            raise ValueError("mu_dtype='float16' requires c2v_msg='code' and data_type='float32'")
+        self._mu16 = mu_dtype == "float16"
         if overlap_select and (
             parity == "sparse"
             or scheduling != "flood-fill"
@@ -1159,6 +1170,8 @@ class RelayBPDecoder:
             c2v_key["msg_layout"] = "slot"
         if self._c2v_code:
             c2v_key["c2v_msg"] = "code"
+        if self._mu16:
+            c2v_key["mu_dtype"] = "float16"
         dummy_L = self._dummy_L_per_gpu.get(gpu_idx)
         if dummy_L is None:
             dummy_L = torch.zeros(1, 1, dtype=self.dtype, device=device_str)
@@ -1278,6 +1291,8 @@ class RelayBPDecoder:
                 vt_key["msg_layout"] = "slot"
             if self._c2v_code:
                 vt_key["c2v_msg"] = "code"
+            if self._mu16:
+                vt_key["mu_dtype"] = "float16"
 
             def _v2c_vt_grid_fn(cfg):
                 vb = int(cfg["VBLOCK"])
@@ -1459,11 +1474,13 @@ class RelayBPDecoder:
         return new_idx, n
 
     def _code_kwargs(self, tensors: Dict, graph: "CSRGraph", with_edge_chk: bool) -> Dict:
-        """Extra kernel arguments for c2v_msg="code" and parity="sparse" ({} when both off).
+        """Extra kernel arguments for c2v_msg="code", mu_dtype and parity ({} when all off).
 
         with_edge_chk is True for the v2c kernel and False for the c2v kernel.
         """
         kw: Dict[str, Any] = {}
+        if self._mu16:
+            kw["MU16"] = True
         if self._sparse_par:
             kw.update(par=tensors["par"], SPARSE_PAR=True)
             if with_edge_chk:
@@ -1585,6 +1602,7 @@ class RelayBPDecoder:
                 "tail": T,
                 **({"msg_layout": "slot"} if self._msg_slot else {}),
                 **({"c2v_msg": "code"} if self._c2v_code else {}),
+                **({"mu_dtype": "float16"} if self._mu16 else {}),
             },
             build_cfgs_fn=build_v2c_vtile_configs,
             kernel=v2c_and_gamma_vtile_kernel,
@@ -1930,7 +1948,9 @@ class RelayBPDecoder:
         }
         # Messages - use unified dtype
         if self.cfg.perf == "throughput":
-            tensors["muT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
+            tensors["muT"] = torch.zeros(
+                self.E, B, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
+            )
             tensors["nuT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
             if self._sparse_par:
                 tensors["par"] = torch.zeros(B, self.C, dtype=torch.int32, device=device_str)
@@ -2384,6 +2404,7 @@ class RelayBPDecoder:
                 PRIOR_BATCHED=prior_batched,
                 S=self._msg_stride(B, B_active),
                 MSG_SLOT=self._msg_slot,
+                MU16=self._mu16,
                 num_warps=num_warps,
                 num_stages=1,
             )
@@ -2431,6 +2452,7 @@ class RelayBPDecoder:
                     use_active=False,  # Full path
                     dtype_enum=dtype_enum,
                     PRIOR_BATCHED=prior_batched,
+                    MU16=self._mu16,
                 ),
                 number=20,
                 grid_fn=_grid_fn,

@@ -280,6 +280,7 @@ class RelayDecoder:
             c2v_msg=str(backend_config.get("c2v_msg", "full")),
             recompact_frac=float(backend_config.get("recompact_frac", 0.0)),
             parity=str(backend_config.get("parity", "gather")),
+            mu_dtype=str(backend_config.get("mu_dtype", "same")),
             overlap_select=bool(backend_config.get("overlap_select", False)),
         )
 
