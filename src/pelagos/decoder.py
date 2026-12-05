@@ -309,11 +309,11 @@ class RelayBPDecoder:
         ] = None,  # Target edges per block (default: 200000)
         layered_block_seed: int = 42,  # Random seed for "permute" policy
         unconverged_correction: str = "first_leg",
-        v2c_kernel: str = "btile",
-        tail_max_active: int = 0,
+        v2c_kernel: str = "auto",
+        tail_max_active: Optional[int] = None,
         done_check_interval: int = 64,
-        msg_layout: str = "lane",
-        c2v_msg: str = "full",
+        msg_layout: str = "auto",
+        c2v_msg: str = "auto",
         recompact_frac: float = 0.0,
         parity: str = "gather",
         mu_dtype: str = "same",
@@ -374,12 +374,14 @@ class RelayBPDecoder:
                 including a leg after which fast_max_unconverged_pct stops the decode.
 
             v2c_kernel: Variable-to-check kernel in throughput mode with flood-fill scheduling.
-                "btile" (default) runs one variable per program; "vtile" runs VBLOCK variables
-                per program. Both give bitwise equal results.
+                "btile" runs one variable per program; "vtile" runs VBLOCK variables per
+                program. Both give bitwise equal results. "auto" (default) is "vtile" in
+                throughput mode with flood-fill scheduling and "btile" otherwise.
             tail_max_active: When > 0 (throughput mode), the c2v kernel and the "vtile" v2c
                 kernel are tuned a second time for this many active lanes, and those configs are
                 used for launches with at most this many active lanes. Results are bitwise
-                equal to tail_max_active=0.
+                equal to tail_max_active=0. None (default) is 64 in throughput mode with
+                flood-fill scheduling and 0 otherwise.
             done_check_interval: In throughput mode, the host reads the all-lanes-done flag
                 after every done_check_interval-th iteration of a leg and after its last
                 iteration (default 64). Iterations after all lanes are done leave every lane
@@ -387,12 +389,16 @@ class RelayBPDecoder:
             msg_layout: Column of a lane's messages in the [E, *] message buffers (throughput
                 mode, flood-fill). "lane" (default) uses the lane index with row stride B.
                 "slot" uses the lane's position in the leg's active list with row stride
-                min(B, B_active rounded up to 16). Both give bitwise equal results.
+                min(B, B_active rounded up to 16). Both give bitwise equal results. "auto"
+                (default) is "slot" in throughput mode with flood-fill scheduling and "lane"
+                otherwise.
             c2v_msg: Storage of check-to-variable messages (throughput mode, flood-fill, with
                 v2c_kernel="vtile"). "full" (default) stores each message. "code" stores one
                 byte per edge (sign and min1/min2 choice) plus the two outgoing magnitudes and
                 the parity bit per check; the v2c kernel rebuilds each message from them.
-                Both give bitwise equal results.
+                Both give bitwise equal results. "auto" (default) is "code" when
+                v2c_kernel resolves to "vtile" (throughput mode, flood-fill) and "full"
+                otherwise.
             recompact_frac: In throughput mode, when > 0, at each host read of the all-done flag
                 (see done_check_interval) the active-lane list of the current leg is rebuilt if
                 at most recompact_frac of its lanes are still active; with msg_layout="slot" the
@@ -432,6 +438,17 @@ class RelayBPDecoder:
                 "code", or is "code" without v2c_kernel="vtile" or with layered scheduling,
                 or refill=True with an unsupported option (see ``refill``).
         """
+        # "auto" defaults: the fastest bitwise-equal settings where they apply (throughput
+        # mode with flood-fill scheduling), the generic kernels otherwise.
+        fast_ok = scheduling == "flood-fill" and (perf or "throughput") == "throughput"
+        if v2c_kernel == "auto":
+            v2c_kernel = "vtile" if fast_ok else "btile"
+        if msg_layout == "auto":
+            msg_layout = "slot" if fast_ok else "lane"
+        if c2v_msg == "auto":
+            c2v_msg = "code" if fast_ok and v2c_kernel == "vtile" else "full"
+        if tail_max_active is None:
+            tail_max_active = 64 if fast_ok else 0
         if c2v_msg not in ("full", "code"):
             raise ValueError(f"c2v_msg must be 'full' or 'code' (got {c2v_msg!r})")
         if c2v_msg == "code" and (
