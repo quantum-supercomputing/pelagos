@@ -55,6 +55,16 @@ All notable changes to Pelagos are documented in this file. The format is based 
   longer varies between tune caches. The chosen select config sets the summation order of
   `weights`, which can differ from before in the last float32 bits. Autotune cache entries
   for the select kernel carry a new key, so it is retuned once.
+- In throughput mode with flood-fill scheduling, `RelayBPDecoder` (and `RelayDecoder`)
+  now default to the variable-tiled v2c kernel, slot message layout, coded check-to-variable
+  messages and tail kernel configs (`v2c_kernel`, `msg_layout`, `c2v_msg` default to
+  `"auto"` and `tail_max_active` to `None`, resolving to `"vtile"`, `"slot"`, `"code"` and
+  64). On an H100 this is 1.8x to 3.0x the previous throughput on the bundled
+  bivariate-bicycle circuits, with the same outputs. Elsewhere (`perf="default"`, layered
+  scheduling) the previous kernels are kept. Setting `v2c_kernel="btile"`,
+  `msg_layout="lane"`, `c2v_msg="full"` and `tail_max_active=0` restores the previous
+  behaviour. The first decode on an empty autotune cache tunes more kernels: up to about
+  30 s longer on an H100.
 
 ### Fixed
 
