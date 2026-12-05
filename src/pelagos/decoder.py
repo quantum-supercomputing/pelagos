@@ -31,13 +31,8 @@ from dataclasses import dataclass
 from .graph import CSRGraph
 from . import autotune as ac
 from .kernels import (
-    c2v_min_sum_kernel,
-    v2c_and_marginals_fused_gamma_kernel,
-    parity_per_check_kernel,
-    parity_from_hard_kernel,
     parity_from_hard_compact_kernel,
     parity_from_hard_compact_with_zero_kernel,
-    init_messages_kernel,
     init_messages_with_priors_EB_kernel,
     c2v_min_sum_btile_kernel,
     v2c_and_gamma_btile_kernel,
@@ -49,7 +44,6 @@ from .kernels import (
     unfreeze_finished_lanes_kernel,
     count_active_blocks_kernel,
     compact_active_indices_kernel,
-    c2v_min_sum_grid_stride_kernel,
     check_and_select_kernel,
     dtype_str_to_enum,
 )
@@ -65,8 +59,6 @@ from .utils import (
 )
 from .autotune import (
     V2C_BTILE_BLOCK_SIZE,
-    build_c2v_configs,
-    build_v2c_configs,
     build_parity_configs,
     build_init_messages_configs,
     build_c2v_btile_configs,
@@ -74,7 +66,6 @@ from .autotune import (
     build_v2c_vtile_configs,
     build_c2v_tail_configs,
     build_check_select_configs,
-    build_c2v_grid_stride_configs,
 )
 
 
@@ -232,11 +223,9 @@ UNCONVERGED_CORRECTIONS = ("first_leg", "last_leg")
 class PerfCfg:
     """Performance configuration for kernel tuning.
 
-    Stores autotuned parameters for different performance modes.
-    Corresponds to kernel configuration in the Rust implementation.
+    Stores fallback kernel parameters; autotuning overrides them.
     """
 
-    perf: str
     msg_dtype: str
     btile: int
     rows_per_chk: int
@@ -262,7 +251,6 @@ class RelayBPDecoder:
 
     Key features:
     - Batch processing for multiple syndrome samples
-    - Two performance modes: default, throughput
     - Support for both plain BP and Relay-BP algorithms
     - Configurable min-sum parameters (alpha, beta)
     - Memory strength (gamma) mixing for ensemble decoding
@@ -291,7 +279,6 @@ class RelayBPDecoder:
         gamma_draw: str = "broadcast",
         bitpack_output: bool = False,
         algo: Optional[str] = None,  # "relay" or "plain"
-        perf: Optional[str] = None,  # "default" | "throughput"
         alpha_iteration_scaling_factor: Optional[float] = 1.0,
         explicit_gammas: Optional[np.ndarray] = None,
         gamma_dist_interval_by_error: Optional[np.ndarray] = None,
@@ -350,7 +337,6 @@ class RelayBPDecoder:
                 Ignored when explicit_gammas is set.
             bitpack_output: whether to return packed error bits for memory efficiency
             algo: "relay" or "plain" algorithm mode
-            perf: "default" or "throughput" performance mode
             alpha_iteration_scaling_factor: scaling factor for alpha ramp schedule
             explicit_gammas: optional np.ndarray of shape (K, V) providing per-leg, per-variable
                 memory strengths γ. Relay leg l (0-based) uses row ((l + 1) % K), the row Rust
@@ -366,7 +352,7 @@ class RelayBPDecoder:
                 switches to flood-fill. Only supported in throughput mode.
             layered_k_iters: Number of layered iterations per leg (default: 0, disabled). When scheduling="layered"
                 and layered_k_iters > 0, first K iterations use block-layered, remaining use flood-fill.
-                Only used when scheduling="layered" and perf="throughput".
+                Only used when scheduling="layered".
             unconverged_correction: Correction returned for a lane with no valid solution in
                 any leg. "first_leg" (default, as in the Rust reference) returns the hard
                 decision at the end of the pre-iter leg, or of relay leg 1 when pre_iter is 0.
@@ -414,7 +400,7 @@ class RelayBPDecoder:
                 are bitwise equal to overlap_select=False.
             refill: When True, decode keeps a fixed number of shots in flight and starts
                 the next shot in a slot as soon as its shot finishes. Requires
-                perf="throughput", algo="relay", pre_iter >= 1, one GPU,
+                algo="relay", pre_iter >= 1, one GPU,
                 gamma_draw="broadcast", flood-fill scheduling, a constant or absent
                 normalized_min_sum_alpha, overlap_select=False, recompact_frac=0 and
                 fast_max_unconverged_pct=None. decode then rejects init_posterior,
@@ -428,48 +414,30 @@ class RelayBPDecoder:
             ValueError: If unconverged_correction is not one of UNCONVERGED_CORRECTIONS, or
                 v2c_kernel is not "btile" or "vtile", tail_max_active < 0, or
                 done_check_interval < 1, or msg_layout is not "lane" or "slot", or is "slot"
-                with layered scheduling or perf="default", or c2v_msg is not "full" or
+                with layered scheduling, or c2v_msg is not "full" or
                 "code", or is "code" without v2c_kernel="vtile" or with layered scheduling,
                 or refill=True with an unsupported option (see ``refill``).
         """
         if c2v_msg not in ("full", "code"):
             raise ValueError(f"c2v_msg must be 'full' or 'code' (got {c2v_msg!r})")
-        if c2v_msg == "code" and (
-            v2c_kernel != "vtile"
-            or scheduling != "flood-fill"
-            or (perf or "throughput") != "throughput"
-        ):
-            raise ValueError(
-                "c2v_msg='code' requires v2c_kernel='vtile', perf='throughput' and flood-fill"
-            )
+        if c2v_msg == "code" and (v2c_kernel != "vtile" or scheduling != "flood-fill"):
+            raise ValueError("c2v_msg='code' requires v2c_kernel='vtile' and flood-fill")
         self._c2v_code = c2v_msg == "code"
         if not 0.0 <= float(recompact_frac) < 1.0:
             raise ValueError(f"recompact_frac must be in [0, 1) (got {recompact_frac})")
         self._recompact_frac = float(recompact_frac)
         if parity not in ("gather", "sparse"):
             raise ValueError(f"parity must be 'gather' or 'sparse' (got {parity!r})")
-        if parity == "sparse" and (
-            v2c_kernel != "vtile"
-            or scheduling != "flood-fill"
-            or (perf or "throughput") != "throughput"
-        ):
-            raise ValueError(
-                "parity='sparse' requires v2c_kernel='vtile', perf='throughput' and flood-fill"
-            )
+        if parity == "sparse" and (v2c_kernel != "vtile" or scheduling != "flood-fill"):
+            raise ValueError("parity='sparse' requires v2c_kernel='vtile' and flood-fill")
         self._sparse_par = parity == "sparse"
         if mu_dtype not in ("same", "float16"):
             raise ValueError(f"mu_dtype must be 'same' or 'float16' (got {mu_dtype!r})")
         if mu_dtype == "float16" and (c2v_msg != "code" or data_type != "float32"):
             raise ValueError("mu_dtype='float16' requires c2v_msg='code' and data_type='float32'")
         self._mu16 = mu_dtype == "float16"
-        if overlap_select and (
-            parity == "sparse"
-            or scheduling != "flood-fill"
-            or (perf or "throughput") != "throughput"
-        ):
-            raise ValueError(
-                "overlap_select requires perf='throughput', flood-fill and parity='gather'"
-            )
+        if overlap_select and (parity == "sparse" or scheduling != "flood-fill"):
+            raise ValueError("overlap_select requires flood-fill and parity='gather'")
         self._overlap = bool(overlap_select)
         self._side_streams: Dict[int, Any] = {}
         self._ev_v2c: Dict[int, Any] = {}
@@ -477,12 +445,8 @@ class RelayBPDecoder:
         self._sel_pending = False
         if msg_layout not in ("lane", "slot"):
             raise ValueError(f"msg_layout must be 'lane' or 'slot' (got {msg_layout!r})")
-        if msg_layout == "slot" and (
-            scheduling != "flood-fill" or (perf or "throughput") != "throughput"
-        ):
-            raise ValueError(
-                "msg_layout='slot' requires perf='throughput' and flood-fill scheduling"
-            )
+        if msg_layout == "slot" and scheduling != "flood-fill":
+            raise ValueError("msg_layout='slot' requires flood-fill scheduling")
         self._msg_slot = msg_layout == "slot"
         if int(done_check_interval) < 1:
             raise ValueError(f"done_check_interval must be >= 1 (got {done_check_interval})")
@@ -589,17 +553,6 @@ class RelayBPDecoder:
             raise ValueError(f"Unknown algo '{algo_norm}'. Use 'relay' or 'plain'.")
         self.algo = algo_norm
 
-        perf_norm = (perf or "throughput").strip().lower()
-        perf_aliases = {
-            "default": "default",
-            "row": "default",
-            "rowwise": "default",
-            "throughput": "throughput",
-            "btile": "throughput",
-        }
-        if perf_norm not in perf_aliases:
-            raise ValueError(f"Unknown perf '{perf_norm}'. Use 'default'/'throughput'.")
-        self.perf = perf_aliases[perf_norm]
         self.alpha_iteration_scaling_factor = float(alpha_iteration_scaling_factor or 1.0)
 
         # Scheduling validation
@@ -610,9 +563,6 @@ class RelayBPDecoder:
             )
         self.scheduling = scheduling_norm
         self.layered_k_iters = int(layered_k_iters) if layered_k_iters is not None else 0
-        # Layered scheduling only works in throughput mode
-        if self.scheduling == "layered" and self.perf != "throughput":
-            raise ValueError("scheduling='layered' requires perf='throughput'")
         # Explicit gammas (for relay legs only). Replicate on each GPU as [K,V] fp32.
         self.explicit_gammas_per_gpu = None
         if explicit_gammas is not None:
@@ -657,12 +607,10 @@ class RelayBPDecoder:
         self._color_layer_sizes: Optional[np.ndarray] = None
         self.layered_block_policy = layered_block_policy
         self._use_delta_trick: bool = (
-            self.scheduling == "layered"
-            and self.perf == "throughput"
-            and layered_block_policy == "color_use_delta_trick"
+            self.scheduling == "layered" and layered_block_policy == "color_use_delta_trick"
         )
         check_permutation: Optional[np.ndarray] = None
-        if self.scheduling == "layered" and self.perf == "throughput":
+        if self.scheduling == "layered":
             # Validate layered_block_policy
             if layered_block_policy not in (
                 "contiguous",
@@ -719,7 +667,7 @@ class RelayBPDecoder:
         self.E = self.graphs[0].E
 
         # Build block metadata for layered scheduling
-        if self.scheduling == "layered" and self.perf == "throughput":
+        if self.scheduling == "layered":
             graph0 = self.graphs[0]
 
             # First, construct block check ranges and variable lists depending on policy
@@ -900,7 +848,6 @@ class RelayBPDecoder:
 
         # Performance configuration (fallback values, overridden by autotuning)
         self.cfg = PerfCfg(
-            perf=self.perf,
             msg_dtype=self.dtype_str,
             btile=64,  # fallback only; tuned meta overrides
             rows_per_chk=16,  # fallback only
@@ -1135,34 +1082,20 @@ class RelayBPDecoder:
         active_idx = torch.arange(B, device=device_str, dtype=torch.int32)
         B_active = B
 
-        if self.cfg.perf == "throughput":
-            self._resolve_throughput_configs(
-                B,
-                B_active,
-                active_idx,
-                tensors,
-                graph,
-                gpu_idx,
-                device_str,
-                log_prior_ratios,
-                alpha,
-                beta,
-                use_alpha,
-                use_beta,
-            )
-        else:
-            self._resolve_default_configs(
-                B,
-                tensors,
-                graph,
-                gpu_idx,
-                device_str,
-                log_prior_ratios,
-                alpha,
-                beta,
-                use_alpha,
-                use_beta,
-            )
+        self._resolve_throughput_configs(
+            B,
+            B_active,
+            active_idx,
+            tensors,
+            graph,
+            gpu_idx,
+            device_str,
+            log_prior_ratios,
+            alpha,
+            beta,
+            use_alpha,
+            use_beta,
+        )
 
     def _resolve_throughput_configs(
         self,
@@ -1689,186 +1622,6 @@ class RelayBPDecoder:
             int(vt.get("num_stages", 1)),
         )
 
-    def _resolve_default_configs(
-        self,
-        B,
-        tensors,
-        graph,
-        gpu_idx,
-        device_str,
-        log_prior_ratios,
-        alpha,
-        beta,
-        use_alpha,
-        use_beta,
-    ):
-        """Resolve autotuning configs for default (row-wise) mode."""
-        # --- C2V ---
-        c2v_key = {
-            "B": B,
-            "C": self.C,
-            "E": self.E,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-        }
-
-        def _c2v_grid_fn(cfg):
-            rows = int(cfg.get("ROWS_PER_CHK", self.cfg.rows_per_chk))
-            return ((B * self.C + rows - 1) // rows,)
-
-        saved = self._get_tuned_meta(
-            kernel_name="c2v_min_sum_kernel",
-            problem_key=c2v_key,
-            build_cfgs_fn=build_c2v_configs,
-            kernel=c2v_min_sum_kernel,
-            grid=(1,),
-            args=(
-                tensors["mu"],
-                tensors["nu"],
-                graph.chk_ptr,
-                graph.chk_edges,
-                tensors["syndrome"],
-                tensors["active"],
-            ),
-            meta_base=dict(
-                B=B,
-                C=self.C,
-                E=self.E,
-                alpha=alpha,
-                beta=beta,
-                use_alpha=use_alpha,
-                use_beta=use_beta,
-                dtype_enum=self._dtype_enum,
-            ),
-            number=20,
-            grid_fn=_c2v_grid_fn,
-            log_name=f"c2v_min_sum_kernel[gpu={gpu_idx}]",
-        )
-        self._rc_c2v_rows = int(saved.get("ROWS_PER_CHK", self.cfg.rows_per_chk))
-        self._rc_c2v_block = int(saved.get("BLOCK_SIZE", 64))
-        self._rc_c2v_warps = int(saved.get("num_warps", 0))
-        self._rc_c2v_stages = int(saved.get("num_stages", 0))
-
-        # --- V2C ---
-        v2c_key = {
-            "B": B,
-            "V": self.V,
-            "E": self.E,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-        }
-
-        def _v2c_grid_fn(cfg):
-            rows = int(cfg.get("ROWS_PER_VAR", self.cfg.rows_per_var))
-            return ((B * self.V + rows - 1) // rows,)
-
-        saved = self._get_tuned_meta(
-            kernel_name="v2c_and_marginals_fused_gamma_kernel",
-            problem_key=v2c_key,
-            build_cfgs_fn=build_v2c_configs,
-            kernel=v2c_and_marginals_fused_gamma_kernel,
-            grid=(1,),
-            args=(
-                tensors["nu"],
-                tensors["mu"],
-                graph.var_ptr,
-                graph.var_edges,
-                tensors["lambda_"],
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                tensors["active"],
-                log_prior_ratios,
-                tensors["gamma"],
-            ),
-            meta_base=dict(B=B, V=self.V, E=self.E, dtype_enum=self._dtype_enum),
-            number=20,
-            grid_fn=_v2c_grid_fn,
-            log_name=f"v2c_and_marginals_fused_gamma_kernel[gpu={gpu_idx}]",
-        )
-        self._rc_v2c_rows = int(saved.get("ROWS_PER_VAR", self.cfg.rows_per_var))
-        self._rc_v2c_block = int(saved.get("BLOCK_SIZE", 64))
-        self._rc_v2c_warps = int(saved.get("num_warps", 0))
-        self._rc_v2c_stages = int(saved.get("num_stages", 0))
-
-        # --- Parity ---
-        parity_key = {
-            "B": B,
-            "C": self.C,
-            "V": self.V,
-            "E": self.E,
-            "ROWS_PER_CHK": self.cfg.rows_per_chk,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-        }
-        parity_meta = dict(B=B, C=self.C, V=self.V, E=self.E, ROWS_PER_CHK=self.cfg.rows_per_chk)
-        parity_grid = ((B * self.C + self.cfg.rows_per_chk - 1) // self.cfg.rows_per_chk,)
-
-        saved = self._get_tuned_meta(
-            kernel_name="parity_per_check_kernel",
-            problem_key=parity_key,
-            build_cfgs_fn=build_parity_configs,
-            kernel=parity_per_check_kernel,
-            grid=parity_grid,
-            args=(
-                tensors["posterior_ratios"],
-                graph.chk_ptr,
-                graph.chk_edges,
-                graph.edge_var,
-                tensors["syndrome"],
-                tensors["check_ok"],
-            ),
-            meta_base=parity_meta,
-            number=20,
-            log_name=f"parity_per_check_kernel[gpu={gpu_idx}]",
-        )
-        self._rc_parity_block = int(saved["BLOCK_SIZE"])
-        self._rc_parity_warps = int(saved.get("num_warps", 0))
-        self._rc_parity_stages = int(saved.get("num_stages", 0))
-
-        # --- Select (shared config for both modes) ---
-        gpu_id = self.device_ids[gpu_idx]
-        wj_gpu = self.wj_per_gpu[gpu_id]
-        select_key = {
-            "B": B,
-            "C": self.C,
-            "V": self.V,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-            "bench": "conv64",
-        }
-
-        saved = self._get_tuned_meta(
-            kernel_name="check_and_select_kernel",
-            problem_key=select_key,
-            build_cfgs_fn=build_check_select_configs,
-            kernel=check_and_select_kernel,
-            grid=(B,),
-            args=(
-                self._select_bench_check_ok(tensors),
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                wj_gpu,
-                tensors["best_weights"],
-                tensors["best_errors"],
-                tensors["valid_solutions"],
-                tensors["found_count"],
-                tensors["active"],
-            ),
-            meta_base=dict(
-                B=B,
-                C=self.C,
-                V=self.V,
-                dtype_enum=self._dtype_enum,
-                NUM_SOLS=int(self.stop_nconv),
-            ),
-            number=20,
-            grid_fn=lambda _cfg: (B,),
-            log_name=f"check_and_select_kernel[gpu={gpu_idx}]",
-        )
-        self._rc_select_block_c = int(saved.get("BLOCK_C", 256))
-        self._rc_select_block_v = int(saved.get("BLOCK_V", 128))
-        self._rc_select_warps = int(saved.get("num_warps", 1))
-
     def _parse_device_spec(self, device: Union[str, List[int], int]) -> List[int]:
         """Parse device specification into list of device IDs.
 
@@ -1993,25 +1746,21 @@ class RelayBPDecoder:
             "in_leg": torch.zeros(1, dtype=torch.uint8, device=device_str),
         }
         # Messages - use unified dtype
-        if self.cfg.perf == "throughput":
-            tensors["muT"] = torch.zeros(
-                self.E, B, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
-            )
-            tensors["nuT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
-            if self._sparse_par:
-                tensors["par"] = torch.zeros(B, self.C, dtype=torch.int32, device=device_str)
-            if self._c2v_code:
-                acc = torch.float64 if self.dtype == torch.float64 else torch.float32
-                tensors["nuc"] = torch.zeros(self.E, B, dtype=torch.uint8, device=device_str)
-                tensors["chk_m1"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
-                tensors["chk_m2"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
-                tensors["chk_sp"] = torch.zeros(self.C, B, dtype=torch.uint8, device=device_str)
-            # Optional L tensor for delta-trick layered scheduling (only used when self._use_delta_trick)
-            if self._use_delta_trick:
-                tensors["L"] = torch.zeros(B, self.V, dtype=self.dtype, device=device_str)
-        else:
-            tensors["mu"] = torch.zeros(B, self.E, dtype=self.dtype, device=device_str)
-            tensors["nu"] = torch.zeros(B, self.E, dtype=self.dtype, device=device_str)
+        tensors["muT"] = torch.zeros(
+            self.E, B, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
+        )
+        tensors["nuT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
+        if self._sparse_par:
+            tensors["par"] = torch.zeros(B, self.C, dtype=torch.int32, device=device_str)
+        if self._c2v_code:
+            acc = torch.float64 if self.dtype == torch.float64 else torch.float32
+            tensors["nuc"] = torch.zeros(self.E, B, dtype=torch.uint8, device=device_str)
+            tensors["chk_m1"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
+            tensors["chk_m2"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
+            tensors["chk_sp"] = torch.zeros(self.C, B, dtype=torch.uint8, device=device_str)
+        # Optional L tensor for delta-trick layered scheduling (only used when self._use_delta_trick)
+        if self._use_delta_trick:
+            tensors["L"] = torch.zeros(B, self.V, dtype=self.dtype, device=device_str)
 
 
         self._device_tensors_per_gpu[gpu_id][B] = tensors
@@ -2041,14 +1790,10 @@ class RelayBPDecoder:
         """
         # Reset all message buffers to zero (will be properly initialized by init kernels)
         # These MUST be reset as they contain state from previous decode calls
-        if self.cfg.perf == "throughput":
-            tensors["muT"].zero_()
-            tensors["nuT"].zero_()
-            if "L" in tensors:
-                tensors["L"].zero_()
-        else:
-            tensors["mu"].zero_()
-            tensors["nu"].zero_()
+        tensors["muT"].zero_()
+        tensors["nuT"].zero_()
+        if "L" in tensors:
+            tensors["L"].zero_()
 
         # Reset beliefs that are used in first iteration BEFORE being overwritten
         # posterior_ratios is used in gamma mixing in the first iteration, so must be clean
@@ -2110,43 +1855,6 @@ class RelayBPDecoder:
         tensors["found_count"].index_fill_(0, lanes, 0)
         tensors["valid_solutions"].index_fill_(0, lanes, 0)
         tensors["sought_solutions"].index_fill_(0, lanes, 1)
-
-    def _get_active_count_from_blocks(self, tensors: Dict, B: int, gpu_idx: int) -> torch.Tensor:
-        """Get active count by summing block_counts (avoids separate count kernel).
-
-        Args:
-            tensors: Device tensors dictionary
-            B: Batch size
-            gpu_idx: GPU index for device string
-
-        Returns:
-            Active count as device tensor (no sync) - use device-side comparison
-        """
-        device_str = self._device_strs[self.device_ids[gpu_idx]]
-        BLOCK_SIZE = 256
-        num_blocks = (B + BLOCK_SIZE - 1) // BLOCK_SIZE
-
-        # Count active per block (reuses block_counts from compaction if available)
-        count_active_blocks_kernel[(num_blocks,)](
-            tensors["active"],
-            tensors["block_counts"],
-            B=B,
-            BLOCK_SIZE=BLOCK_SIZE,
-            num_blocks=num_blocks,
-        )
-        # Sum block counts on device (no sync) - return tensor for device-side comparison
-        if "active_count_tensor" not in tensors:
-            tensors["active_count_tensor"] = torch.zeros(1, dtype=torch.int32, device=device_str)
-        # torch.sum() returns a 0D scalar tensor, use in-place copy to avoid sync
-        total_sum = torch.sum(tensors["block_counts"]).to(torch.int32)
-        # Copy scalar to 1D tensor element without sync (both on device)
-        if total_sum.dim() == 0:
-            # 0D scalar - expand to 1D and copy in-place
-            tensors["active_count_tensor"].copy_(total_sum.unsqueeze(0))
-        else:
-            # Already 1D - direct copy
-            tensors["active_count_tensor"].copy_(total_sum)
-        return tensors["active_count_tensor"]
 
     def _compact_active_indices_on_device(
         self, tensors: Dict, B: int, gpu_idx: int
@@ -2281,141 +1989,6 @@ class RelayBPDecoder:
             **self._code_kwargs(tensors, graph, with_edge_chk=False),
             num_warps=c2v_warps,
             num_stages=c2v_stages,
-        )
-
-    def _launch_c2v_kernel(self, tensors: Dict, B: int, graph: "CSRGraph" = None, gpu_idx: int = 0):
-        """Launch check-to-variable kernel."""
-        if graph is None:
-            graph = self.graphs[gpu_idx]
-        alpha = getattr(self, "_alpha_current", self.normalized_min_sum_alpha or 0.0)
-        beta = self.offset_min_sum_beta or 0.0
-        use_alpha = self.normalized_min_sum_alpha is not None
-        use_beta = self.offset_min_sum_beta is not None
-
-        rows = self._rc_c2v_rows
-        grid = (((B * self.C) + rows - 1) // rows,)
-
-        c2v_min_sum_kernel[grid](
-            tensors["mu"],
-            tensors["nu"],
-            graph.chk_ptr,
-            graph.chk_edges,
-            tensors["syndrome"],
-            tensors["active"],
-            B=B,
-            C=self.C,
-            E=self.E,
-            alpha=alpha,
-            beta=beta,
-            use_alpha=use_alpha,
-            use_beta=use_beta,
-            dtype_enum=self._dtype_enum,
-            BLOCK_SIZE=self._rc_c2v_block,
-            ROWS_PER_CHK=rows,
-            num_warps=self._rc_c2v_warps,
-            num_stages=self._rc_c2v_stages,
-        )
-
-    def _launch_v2c_fused_gamma_kernel(
-        self,
-        tensors: Dict,
-        B: int,
-        graph: "CSRGraph" = None,
-        log_prior_ratios: torch.Tensor = None,
-        gpu_idx: int = 0,
-        prior_batched: bool = False,
-    ):
-        """Launch variable-to-check and marginals kernel with fused gamma mixing."""
-        if graph is None:
-            graph = self.graphs[gpu_idx]
-        if log_prior_ratios is None:
-            log_prior_ratios = self.log_prior_ratios_per_gpu[gpu_idx]
-
-        rows = self._rc_v2c_rows
-        grid = (((B * self.V) + rows - 1) // rows,)
-
-        v2c_and_marginals_fused_gamma_kernel[grid](
-            tensors["nu"],
-            tensors["mu"],
-            graph.var_ptr,
-            graph.var_edges,
-            tensors["lambda_"],
-            tensors["posterior_ratios"],
-            tensors["hard_dec"],
-            tensors["active"],
-            log_prior_ratios,
-            tensors["gamma"],
-            B=B,
-            V=self.V,
-            E=self.E,
-            dtype_enum=self._dtype_enum,
-            BLOCK_SIZE=self._rc_v2c_block,
-            ROWS_PER_VAR=rows,
-            PRIOR_BATCHED=prior_batched,
-            num_warps=self._rc_v2c_warps,
-            num_stages=self._rc_v2c_stages,
-        )
-
-    def _launch_parity_check_kernel(
-        self, tensors: Dict, B: int, graph: "CSRGraph" = None, gpu_idx: int = 0
-    ):
-        """Launch parity check kernel with pre-resolved config."""
-        if graph is None:
-            graph = self.graphs[gpu_idx]
-        assert not (self.cfg.perf == "throughput"), (
-            "Throughput mode must use parity_from_hard_kernel"
-        )
-        total = B * self.C
-        grid = ((total + self.cfg.rows_per_chk - 1) // self.cfg.rows_per_chk,)
-        meta_base = dict(B=B, C=self.C, V=self.V, E=self.E, ROWS_PER_CHK=self.cfg.rows_per_chk)
-
-        parity_per_check_kernel[grid](
-            tensors["posterior_ratios"],
-            graph.chk_ptr,
-            graph.chk_edges,
-            graph.edge_var,
-            tensors["syndrome"],
-            tensors["check_ok"],
-            **meta_base,
-            BLOCK_SIZE=self._rc_parity_block,
-            num_warps=self._rc_parity_warps,
-            num_stages=self._rc_parity_stages,
-        )
-
-    def _launch_init_kernel(
-        self,
-        tensors: Dict,
-        B: int,
-        graph: "CSRGraph" = None,
-        log_prior_ratios: torch.Tensor = None,
-        gpu_idx: int = 0,
-    ):
-        """Launch message initialization kernel for default mode.
-
-        Initializes messages to match Rust:
-        - nu (check_to_variable) -> zero
-        - mu (variable_to_check) -> log_prior_ratios
-        """
-        if graph is None:
-            graph = self.graphs[gpu_idx]
-        if log_prior_ratios is None:
-            log_prior_ratios = self.log_prior_ratios_per_gpu[gpu_idx]
-        N = B * self.E
-        BLOCK = 1024
-        grid = ((N + BLOCK - 1) // BLOCK,)
-        # Estimate: init kernel uses default 1 warp per program
-        num_warps = 1
-        dtype_enum = self._dtype_enum
-        init_messages_kernel[grid](
-            tensors["mu"],
-            tensors["nu"],
-            graph.edge_var,
-            log_prior_ratios.squeeze(0),  # [V] prior LLRs
-            B,
-            self.E,
-            self.V,
-            dtype_enum=dtype_enum,
-            BLOCK=BLOCK,
         )
 
     def _launch_init_messages_with_priors_EB(
@@ -2699,61 +2272,6 @@ class RelayBPDecoder:
             num_stages=self._rc_v2c_stages,
         )
 
-    def _launch_parity_from_hard_kernel(
-        self, tensors: Dict, B: int, graph: "CSRGraph" = None, gpu_idx: int = 0
-    ):
-        """Launch parity check using hard_dec (for throughput mode)."""
-        if graph is None:
-            graph = self.graphs[gpu_idx]
-        total = B * self.C
-        grid = ((total + self.cfg.rows_per_chk - 1) // self.cfg.rows_per_chk,)
-        problem_key = {
-            "B": B,
-            "C": self.C,
-            "V": self.V,
-            "E": self.E,
-            "ROWS_PER_CHK": self.cfg.rows_per_chk,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-        }
-        meta_base = dict(B=B, C=self.C, V=self.V, E=self.E, ROWS_PER_CHK=self.cfg.rows_per_chk)
-
-        saved = self._get_tuned_meta(
-            kernel_name="parity_from_hard_kernel",
-            problem_key=problem_key,
-            build_cfgs_fn=build_parity_configs,
-            kernel=parity_from_hard_kernel,
-            grid=grid,
-            args=(
-                tensors["hard_dec"],
-                graph.chk_ptr,
-                graph.chk_edges,
-                graph.edge_var,
-                tensors["syndrome"],
-                tensors["check_ok"],
-            ),
-            meta_base=meta_base,
-            number=20,
-            log_name=f"parity_from_hard_kernel[gpu={gpu_idx}]",
-        )
-
-        block_size = int(saved["BLOCK_SIZE"])
-        num_warps = int(saved.get("num_warps", 0))
-        num_stages = int(saved.get("num_stages", 0))
-
-        parity_from_hard_kernel[grid](
-            tensors["hard_dec"],
-            graph.chk_ptr,
-            graph.chk_edges,
-            graph.edge_var,
-            tensors["syndrome"],
-            tensors["check_ok"],
-            **meta_base,
-            BLOCK_SIZE=block_size,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-
     def _launch_parity_from_hard_compact_with_zero_kernel(
         self, tensors: Dict, B: int, graph: "CSRGraph" = None, gpu_idx: int = 0
     ):
@@ -2840,7 +2358,7 @@ class RelayBPDecoder:
             B: batch size
             active_idx: optional compact active indices
             B_active: number of active lanes
-            force_hard: if True, use hard_dec parity path regardless of perf mode
+            force_hard: unused (the parity path is always the hard-decision one)
             graph: CSRGraph instance (defaults to self.graphs[gpu_idx])
             gpu_idx: GPU index (for device string if needed)
         """
@@ -2849,7 +2367,7 @@ class RelayBPDecoder:
         if B_active is not None and B_active == 0:
             return
         # Launch the right parity kernel
-        if self._sparse_par and self.cfg.perf == "throughput":
+        if self._sparse_par:
             if active_idx is None:
                 active_idx = torch.arange(B, device=tensors["par"].device, dtype=torch.int32)
                 B_active = B
@@ -2862,22 +2380,14 @@ class RelayBPDecoder:
                 self.C,
                 BLOCK=256,
             )
-        elif self.cfg.perf == "throughput" or force_hard:
-            if (
-                self.cfg.perf == "throughput"
-                and B_active is not None
-                and active_idx is not None
-                and B_active < B
-            ):
-                self._launch_parity_from_hard_compact_kernel(
-                    tensors, B, active_idx, B_active, graph=graph, gpu_idx=gpu_idx
-                )
-            else:
-                self._launch_parity_from_hard_compact_with_zero_kernel(
-                    tensors, B, graph=graph, gpu_idx=gpu_idx
-                )
+        elif B_active is not None and active_idx is not None and B_active < B:
+            self._launch_parity_from_hard_compact_kernel(
+                tensors, B, active_idx, B_active, graph=graph, gpu_idx=gpu_idx
+            )
         else:
-            self._launch_parity_check_kernel(tensors, B, graph=graph, gpu_idx=gpu_idx)
+            self._launch_parity_from_hard_compact_with_zero_kernel(
+                tensors, B, graph=graph, gpu_idx=gpu_idx
+            )
 
         # Device-side select using pre-resolved config
         gpu_id = self.device_ids[gpu_idx]
@@ -2982,12 +2492,6 @@ class RelayBPDecoder:
             or prior_llr is not None
         )
         if advanced_args_used:
-            if self.cfg.perf != "throughput":
-                raise ValueError(
-                    "init_posterior / init_gamma / skip_relay_legs / pre_iter_override / "
-                    "return_last_posterior are only supported in throughput perf mode "
-                    f"(got perf={self.cfg.perf!r})."
-                )
             if self.num_gpus > 1:
                 raise ValueError(
                     "init_posterior / init_gamma / skip_relay_legs / pre_iter_override / "
@@ -3064,7 +2568,7 @@ class RelayBPDecoder:
 
         Raises:
             ValueError: If fast_max_unconverged_pct is not None, gamma_draw is not "broadcast",
-                perf is not "throughput", algo is not "relay", more than one GPU is used,
+                algo is not "relay", more than one GPU is used,
                 normalized_min_sum_alpha is 0 (alpha schedule), scheduling is not
                 "flood-fill", recompact_frac > 0, overlap_select is set, pre_iter < 1,
                 set_max_iter < 1 with num_sets > 0, refill_slots < 1 or refill_interval < 1.
@@ -3073,7 +2577,6 @@ class RelayBPDecoder:
         checks = [
             ("fast_max_unconverged_pct", fast_max_unconverged_pct is not None),
             ("gamma_draw", self.gamma_draw != "broadcast"),
-            ("perf", self.perf != "throughput"),
             ("algo", self.algo != "relay"),
             ("device", self.num_gpus > 1),
             ("normalized_min_sum_alpha", self.normalized_min_sum_alpha == 0),
@@ -3295,138 +2798,53 @@ class RelayBPDecoder:
         # Build active lane compaction for efficiency (only for non-throughput mode)
         # In throughput mode we keep the caller-provided active index set.
         # For batch=1, skip expensive compaction (always active, no sync needed)
-        if self.cfg.perf == "default":
-            if B == 1:
-                # Skip compaction for batch=1 - always active, avoid sync overhead
-                device_str = self._device_strs[self.device_ids[gpu_idx]]
-                compact_active_idx = torch.tensor([0], dtype=torch.int32, device=device_str)
-                compact_B_active = 1
-            else:
-                compact_active_idx, compact_B_active = self._compact_active_indices_on_device(
-                    tensors, B, gpu_idx
-                )
-        else:
-            compact_active_idx, compact_B_active = local_active_idx, local_B_active
+        compact_active_idx, compact_B_active = local_active_idx, local_B_active
 
         # Message passing: C2V and V2C
-        if self.cfg.perf == "throughput":
-            if local_B_active == 0:
-                pass  # nothing to do for BTILE kernels this iteration
-            else:
-                # Check if we should use layered scheduling for this iteration.
-                # layered_k_iters semantics:
-                #   0  -> flood-fill only (no layered iterations)
-                #  <0  -> always layered (all iterations in layered mode)
-                #  >0  -> use layered for first K iterations, then flood-fill
-                use_layered = (
-                    self.scheduling == "layered"
-                    and self.block_metadata is not None
-                    and (self.layered_k_iters < 0 or t < self.layered_k_iters)
-                )
+        if local_B_active == 0:
+            pass  # nothing to do for BTILE kernels this iteration
+        else:
+            # Check if we should use layered scheduling for this iteration.
+            # layered_k_iters semantics:
+            #   0  -> flood-fill only (no layered iterations)
+            #  <0  -> always layered (all iterations in layered mode)
+            #  >0  -> use layered for first K iterations, then flood-fill
+            use_layered = (
+                self.scheduling == "layered"
+                and self.block_metadata is not None
+                and (self.layered_k_iters < 0 or t < self.layered_k_iters)
+            )
 
-                if use_layered:
-                    # Block-layered scheduling: process blocks sequentially
-                    block_meta = self.block_metadata
-                    num_blocks = block_meta["num_blocks"]
-                    block_chk_start = block_meta["block_chk_start"]
-                    block_chk_end = block_meta["block_chk_end"]
-                    block_var_ptr = block_meta["block_var_ptr"]
-                    block_vars = block_meta["block_vars"]
+            if use_layered:
+                # Block-layered scheduling: process blocks sequentially
+                block_meta = self.block_metadata
+                num_blocks = block_meta["num_blocks"]
+                block_chk_start = block_meta["block_chk_start"]
+                block_chk_end = block_meta["block_chk_end"]
+                block_var_ptr = block_meta["block_var_ptr"]
+                block_vars = block_meta["block_vars"]
 
-                    # Rotate block order (simple rotation: shift by iteration)
-                    # This helps with early syndrome drop by varying block processing order
-                    block_perm = [(t + b) % num_blocks for b in range(num_blocks)]
+                # Rotate block order (simple rotation: shift by iteration)
+                # This helps with early syndrome drop by varying block processing order
+                block_perm = [(t + b) % num_blocks for b in range(num_blocks)]
 
-                    # Use CPU-side precomputed ranges
-                    block_chk_start_cpu = block_meta["block_chk_start_cpu"]
-                    block_chk_end_cpu = block_meta["block_chk_end_cpu"]
-                    block_var_ptr_cpu = block_meta["block_var_ptr_cpu"]
+                # Use CPU-side precomputed ranges
+                block_chk_start_cpu = block_meta["block_chk_start_cpu"]
+                block_chk_end_cpu = block_meta["block_chk_end_cpu"]
+                block_var_ptr_cpu = block_meta["block_var_ptr_cpu"]
 
-                    if self.layered_block_policy == "color_use_delta_trick":
-                        # Delta-trick layered path: use modified C2V that updates L in-place
-                        for block_idx_perm in block_perm:
-                            chk_start = int(block_chk_start_cpu[block_idx_perm])
-                            chk_end = int(block_chk_end_cpu[block_idx_perm])
-                            if chk_end <= chk_start:
-                                continue
-                            var_start = int(block_var_ptr_cpu[block_idx_perm])
-                            var_end = int(block_var_ptr_cpu[block_idx_perm + 1])
-                            if var_end <= var_start:
-                                continue
-                            # C2V delta-trick for this block (updates nuT and L)
-                            self._launch_c2v_btile(
-                                tensors,
-                                B,
-                                local_active_idx,
-                                local_B_active,
-                                graph=graph,
-                                gpu_idx=gpu_idx,
-                                chk_start=chk_start,
-                                chk_end=chk_end,
-                                use_delta=True,
-                            )
-                        # After all blocks, update posterior_ratios and hard_dec from L
-                        BLOCK_V = 128
-                        bt = BLOCK_V
-                        grid_dim1 = (local_B_active + bt - 1) // bt
-                        grid = (self.V, grid_dim1)
-                        post_from_L_kernel[grid](
-                            tensors["L"],
-                            tensors["posterior_ratios"],
-                            tensors["hard_dec"],
-                            local_active_idx,
-                            B,
-                            local_B_active,
-                            self.V,
-                            dtype_enum=self._dtype_enum,
-                            BLOCK_V=BLOCK_V,
-                        )
-                    else:
-                        for block_idx_perm in block_perm:
-                            chk_start = int(block_chk_start_cpu[block_idx_perm])
-                            chk_end = int(block_chk_end_cpu[block_idx_perm])
-
-                            # Skip empty blocks (can occur with edge-balanced splitting on irregular degree distributions)
-                            if chk_end <= chk_start:
-                                continue
-
-                            # Get variable range for this block
-                            var_start = int(block_var_ptr_cpu[block_idx_perm])
-                            var_end = int(block_var_ptr_cpu[block_idx_perm + 1])
-
-                            # Skip if no variables in this block
-                            if var_end <= var_start:
-                                continue
-
-                            # C2V for block
-                            self._launch_c2v_btile(
-                                tensors,
-                                B,
-                                local_active_idx,
-                                local_B_active,
-                                graph=graph,
-                                gpu_idx=gpu_idx,
-                                chk_start=chk_start,
-                                chk_end=chk_end,
-                            )
-                            # V2C for block vars
-                            self._launch_v2c_btile(
-                                tensors,
-                                B,
-                                write_hard=True,
-                                active_idx=local_active_idx,
-                                B_active=local_B_active,
-                                graph=graph,
-                                log_prior_ratios=log_prior_ratios,
-                                gpu_idx=gpu_idx,
-                                block_vars=block_vars,
-                                block_var_ptr=block_var_ptr,
-                                block_idx=block_idx_perm,
-                                prior_batched=prior_batched,
-                            )
-                else:
-                    # Flood-fill scheduling: process all checks then all vars
-                    if not c2v_pre_launched:
+                if self.layered_block_policy == "color_use_delta_trick":
+                    # Delta-trick layered path: use modified C2V that updates L in-place
+                    for block_idx_perm in block_perm:
+                        chk_start = int(block_chk_start_cpu[block_idx_perm])
+                        chk_end = int(block_chk_end_cpu[block_idx_perm])
+                        if chk_end <= chk_start:
+                            continue
+                        var_start = int(block_var_ptr_cpu[block_idx_perm])
+                        var_end = int(block_var_ptr_cpu[block_idx_perm + 1])
+                        if var_end <= var_start:
+                            continue
+                        # C2V delta-trick for this block (updates nuT and L)
                         self._launch_c2v_btile(
                             tensors,
                             B,
@@ -3434,39 +2852,101 @@ class RelayBPDecoder:
                             local_B_active,
                             graph=graph,
                             gpu_idx=gpu_idx,
+                            chk_start=chk_start,
+                            chk_end=chk_end,
+                            use_delta=True,
                         )
-                    self._wait_select()
-                    self._launch_v2c_btile(
+                    # After all blocks, update posterior_ratios and hard_dec from L
+                    BLOCK_V = 128
+                    bt = BLOCK_V
+                    grid_dim1 = (local_B_active + bt - 1) // bt
+                    grid = (self.V, grid_dim1)
+                    post_from_L_kernel[grid](
+                        tensors["L"],
+                        tensors["posterior_ratios"],
+                        tensors["hard_dec"],
+                        local_active_idx,
+                        B,
+                        local_B_active,
+                        self.V,
+                        dtype_enum=self._dtype_enum,
+                        BLOCK_V=BLOCK_V,
+                    )
+                else:
+                    for block_idx_perm in block_perm:
+                        chk_start = int(block_chk_start_cpu[block_idx_perm])
+                        chk_end = int(block_chk_end_cpu[block_idx_perm])
+
+                        # Skip empty blocks (can occur with edge-balanced splitting on irregular degree distributions)
+                        if chk_end <= chk_start:
+                            continue
+
+                        # Get variable range for this block
+                        var_start = int(block_var_ptr_cpu[block_idx_perm])
+                        var_end = int(block_var_ptr_cpu[block_idx_perm + 1])
+
+                        # Skip if no variables in this block
+                        if var_end <= var_start:
+                            continue
+
+                        # C2V for block
+                        self._launch_c2v_btile(
+                            tensors,
+                            B,
+                            local_active_idx,
+                            local_B_active,
+                            graph=graph,
+                            gpu_idx=gpu_idx,
+                            chk_start=chk_start,
+                            chk_end=chk_end,
+                        )
+                        # V2C for block vars
+                        self._launch_v2c_btile(
+                            tensors,
+                            B,
+                            write_hard=True,
+                            active_idx=local_active_idx,
+                            B_active=local_B_active,
+                            graph=graph,
+                            log_prior_ratios=log_prior_ratios,
+                            gpu_idx=gpu_idx,
+                            block_vars=block_vars,
+                            block_var_ptr=block_var_ptr,
+                            block_idx=block_idx_perm,
+                            prior_batched=prior_batched,
+                        )
+            else:
+                # Flood-fill scheduling: process all checks then all vars
+                if not c2v_pre_launched:
+                    self._launch_c2v_btile(
                         tensors,
                         B,
-                        write_hard=True,
-                        active_idx=local_active_idx,
-                        B_active=local_B_active,
+                        local_active_idx,
+                        local_B_active,
                         graph=graph,
-                        log_prior_ratios=log_prior_ratios,
                         gpu_idx=gpu_idx,
-                        block_vars=None,
-                        block_var_ptr=None,
-                        block_idx=-1,
-                        prior_batched=prior_batched,
                     )
-        else:
-            self._launch_c2v_kernel(tensors, B, graph=graph, gpu_idx=gpu_idx)
-            # Fused V2C + gamma mixing updates lambda_ internally
-            self._launch_v2c_fused_gamma_kernel(
-                tensors,
-                B,
-                graph=graph,
-                log_prior_ratios=log_prior_ratios,
-                gpu_idx=gpu_idx,
-                prior_batched=prior_batched,
-            )
+                self._wait_select()
+                self._launch_v2c_btile(
+                    tensors,
+                    B,
+                    write_hard=True,
+                    active_idx=local_active_idx,
+                    B_active=local_B_active,
+                    graph=graph,
+                    log_prior_ratios=log_prior_ratios,
+                    gpu_idx=gpu_idx,
+                    block_vars=None,
+                    block_var_ptr=None,
+                    block_idx=-1,
+                    prior_batched=prior_batched,
+                )
 
         # Check parity and select solutions every iteration
         # Use compacted indices in non-throughput mode; in throughput mode we
         # pass through the caller-provided active index set.
         side = None
-        if self._overlap and self.cfg.perf == "throughput":
+        if self._overlap:
             dev = torch.cuda.current_device()
             if dev not in self._side_streams:
                 self._side_streams[dev] = torch.cuda.Stream(device=dev)
@@ -3592,462 +3072,6 @@ class RelayBPDecoder:
             return result
         return None
 
-    def _run_bp_iterations_grid_stride(
-        self,
-        start_iter: int,
-        max_iter: int,
-        tensors: Dict,
-        B: int,
-        active_idx: torch.Tensor,
-        B_active: int,
-        graph: "CSRGraph",
-        log_prior_ratios: torch.Tensor,
-        gpu_idx: int,
-        in_leg_python: bool,
-        force_hard: bool = False,
-        prior_batched: bool = False,
-        wj_override: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, int, bool, int]:
-        """Run multiple BP iterations using C2V grid-stride kernel with separate V2C/parity/select phases.
-
-        This method uses c2v_min_sum_grid_stride_kernel (C2V only) with grid-stride parallelism
-        to efficiently split work across GPU SMs. V2C, parity, and selection run in separate
-        kernel launches after C2V completes.
-
-        Performance:
-        - Uses grid-stride parallelism: grid = (B * work_items_per_batch,) splits work across SMs
-        - 5 kernel launches per iteration (C2V, V2C, parity, select, freeze)
-        - 1 sync per iteration for convergence checking
-
-        Returns:
-            Tuple of (active_idx, B_active, all_done, iterations_run)
-        """
-        if graph is None:
-            graph = self.graphs[gpu_idx]
-        if log_prior_ratios is None:
-            log_prior_ratios = self.log_prior_ratios_per_gpu[gpu_idx]
-
-        gpu_id = self.device_ids[gpu_idx]
-        wj_gpu = wj_override if prior_batched else self.wj_per_gpu[gpu_id]
-
-        alpha_base = self.normalized_min_sum_alpha or 0.0
-        alpha_scaling = float(self.alpha_iteration_scaling_factor or 1.0)
-        use_alpha = self.normalized_min_sum_alpha is not None
-        use_beta = self.offset_min_sum_beta is not None
-        beta = self.offset_min_sum_beta or 0.0
-
-        # Grid calculation depends on ROWS_PER_CHK/ROWS_PER_VAR (will be determined by autotuner)
-        # We need to provide a grid for autotuning, so use a reasonable default
-        # The actual grid will be recalculated after we get the tuned config
-        work_dim = max(self.C, self.V)
-        default_rows_per_chk = 1
-        default_rows_per_var = 1
-        default_grid = (B * work_dim,)  # Grid for ROWS_PER_CHK=1 (will be adjusted)
-
-        # Autotune iteration-fused kernel
-        problem_key = {
-            "B": B,
-            "C": self.C,
-            "V": self.V,
-            "E": self.E,
-            "sparsity_hash": graph.sparsity_hash,
-            "dtype_enum": self._dtype_enum,
-            "use_alpha": use_alpha,
-            "use_beta": use_beta,
-            "in_leg": 1 if in_leg_python else 0,
-        }
-
-        # Grid function that adjusts grid based on ROWS_PER_CHK
-        def _grid_fn(cfg):
-            rows_chk = int(cfg.get("ROWS_PER_CHK", default_rows_per_chk))
-            # Each program processes ROWS_PER_CHK consecutive checks/vars
-            # work_items_per_batch = (work_dim + ROWS_PER_CHK - 1) // ROWS_PER_CHK
-            # grid = B * work_items_per_batch
-            work_dim = max(self.C, self.V)
-            work_items_per_batch = (work_dim + rows_chk - 1) // rows_chk
-            grid_size = B * work_items_per_batch
-            return (grid_size,)
-
-        saved = self._get_tuned_meta(
-            kernel_name="c2v_min_sum_grid_stride_kernel",
-            problem_key=problem_key,
-            build_cfgs_fn=build_c2v_grid_stride_configs,
-            kernel=c2v_min_sum_grid_stride_kernel,
-            grid=default_grid,
-            args=(
-                tensors["mu"],
-                tensors["nu"],
-                graph.chk_ptr,
-                graph.chk_edges,
-                graph.var_ptr,
-                graph.var_edges,
-                graph.edge_var,
-                tensors["lambda_"],
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                tensors["syndrome"],
-                log_prior_ratios,
-                tensors["gamma"],
-                tensors["active"],
-                tensors["check_ok"],
-                tensors["best_weights"],
-                tensors["best_errors"],
-                tensors["valid_solutions"],
-                tensors["found_count"],
-                wj_gpu,
-                B,
-                self.C,
-                self.V,
-                self.E,
-                0,  # iteration (will vary)
-                alpha_base,
-                alpha_scaling,
-                use_alpha,
-                use_beta,
-                beta,
-                1 if in_leg_python else 0,
-                self._dtype_enum,
-            ),
-            meta_base={},
-            number=20,
-            grid_fn=_grid_fn,
-            log_name=f"c2v_min_sum_grid_stride_kernel[gpu={gpu_idx}]",
-        )
-
-        block_size = int(saved["BLOCK_SIZE"])
-        num_warps = int(saved.get("num_warps", 4))
-        num_stages = int(saved.get("num_stages", 1))
-        rows_per_chk = int(saved.get("ROWS_PER_CHK", default_rows_per_chk))
-        rows_per_var = int(saved.get("ROWS_PER_VAR", default_rows_per_var))
-
-        # Recalculate grid based on tuned ROWS_PER_CHK
-        # Each program processes ROWS_PER_CHK consecutive checks/vars
-        work_dim = max(self.C, self.V)
-        work_items_per_batch = (work_dim + rows_per_chk - 1) // rows_per_chk
-        grid = (B * work_items_per_batch,)
-
-        # Cache other kernel configs to avoid overhead
-        from .kernels import (
-            check_and_select_kernel,
-            v2c_and_marginals_fused_gamma_kernel,
-            parity_from_hard_kernel,
-            freeze_finished_lanes_kernel,
-        )
-        from .autotune import build_check_select_configs, build_v2c_configs, build_parity_configs
-
-        # Cache V2C config
-        v2c_problem_key = {
-            "B": B,
-            "V": self.V,
-            "E": self.E,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-        }
-
-        def _v2c_grid_fn(cfg):
-            rows = int(cfg.get("ROWS_PER_VAR", self.cfg.rows_per_var))
-            return (((B * self.V) + rows - 1) // rows,)
-
-        v2c_saved = self._get_tuned_meta(
-            kernel_name="v2c_and_marginals_fused_gamma_kernel",
-            problem_key=v2c_problem_key,
-            build_cfgs_fn=build_v2c_configs,
-            kernel=v2c_and_marginals_fused_gamma_kernel,
-            grid=(1,),
-            args=(
-                tensors["nu"],
-                tensors["mu"],
-                graph.var_ptr,
-                graph.var_edges,
-                tensors["lambda_"],
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                tensors["active"],
-                log_prior_ratios,
-                tensors["gamma"],
-            ),
-            meta_base=dict(
-                B=B, V=self.V, E=self.E, dtype_enum=self._dtype_enum, PRIOR_BATCHED=prior_batched
-            ),
-            number=20,
-            grid_fn=_v2c_grid_fn,
-            log_name=f"v2c_and_marginals_fused_gamma_kernel[gpu={gpu_idx}]",
-        )
-        v2c_rows = int(v2c_saved.get("ROWS_PER_VAR", self.cfg.rows_per_var))
-        v2c_grid = (((B * self.V) + v2c_rows - 1) // v2c_rows,)
-        v2c_block_size = int(v2c_saved.get("BLOCK_SIZE", 64))
-        v2c_num_warps = int(v2c_saved.get("num_warps", 0))
-        v2c_num_stages = int(v2c_saved.get("num_stages", 0))
-
-        # Cache parity config
-        parity_grid = ((B * self.C + self.cfg.rows_per_chk - 1) // self.cfg.rows_per_chk,)
-        parity_problem_key = {
-            "B": B,
-            "C": self.C,
-            "V": self.V,
-            "E": self.E,
-            "ROWS_PER_CHK": self.cfg.rows_per_chk,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-        }
-        parity_meta_base = dict(
-            B=B, C=self.C, V=self.V, E=self.E, ROWS_PER_CHK=self.cfg.rows_per_chk
-        )
-
-        parity_saved = self._get_tuned_meta(
-            kernel_name="parity_from_hard_kernel",
-            problem_key=parity_problem_key,
-            build_cfgs_fn=build_parity_configs,
-            kernel=parity_from_hard_kernel,
-            grid=parity_grid,
-            args=(
-                tensors["hard_dec"],
-                graph.chk_ptr,
-                graph.chk_edges,
-                graph.edge_var,
-                tensors["syndrome"],
-                tensors["check_ok"],
-            ),
-            meta_base=parity_meta_base,
-            number=20,
-            log_name=f"parity_from_hard_kernel[gpu={gpu_idx}]",
-        )
-        parity_block_size = int(parity_saved["BLOCK_SIZE"])
-        parity_num_warps = int(parity_saved.get("num_warps", 0))
-        parity_num_stages = int(parity_saved.get("num_stages", 0))
-
-        # Cache select config
-        select_grid = (B,)
-        select_problem_key = {
-            "B": B,
-            "C": self.C,
-            "V": self.V,
-            "dtype": self.dtype_str,
-            "sparsity_hash": graph.sparsity_hash,
-            "bench": "conv64",
-        }
-        select_saved = self._get_tuned_meta(
-            kernel_name="check_and_select_kernel",
-            problem_key=select_problem_key,
-            build_cfgs_fn=build_check_select_configs,
-            kernel=check_and_select_kernel,
-            grid=select_grid,
-            args=(
-                self._select_bench_check_ok(tensors),
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                wj_gpu,
-                tensors["best_weights"],
-                tensors["best_errors"],
-                tensors["valid_solutions"],
-                tensors["found_count"],
-                tensors["active"],
-            ),
-            meta_base=dict(
-                B=B,
-                C=self.C,
-                V=self.V,
-                dtype_enum=self._dtype_enum,
-                NUM_SOLS=int(self.stop_nconv),
-                PRIOR_BATCHED=prior_batched,
-            ),
-            number=20,
-            log_name=f"check_and_select_kernel[gpu={gpu_idx}]",
-        )
-        select_block_c = int(select_saved.get("BLOCK_C", 256))
-        select_block_v = int(select_saved.get("BLOCK_V", 256))
-        select_num_warps = int(select_saved.get("num_warps", 1))
-        select_num_stages = int(select_saved.get("num_stages", 1))
-
-        C_val = self.C
-        V_val = self.V
-        E_val = self.E
-        dtype_enum_val = self._dtype_enum
-        stop_nconv_val = self.stop_nconv
-        in_leg_val = 1 if in_leg_python else 0
-
-        # Cache tensor references
-        active_tensor = tensors["active"]
-        iter_counter_tensor = tensors["iter_counter"]
-        mu_tensor = tensors["mu"]
-        nu_tensor = tensors["nu"]
-        lam_tensor = tensors["lambda_"]
-        posterior_tensor = tensors["posterior_ratios"]
-        hard_dec_tensor = tensors["hard_dec"]
-        syndrome_tensor = tensors["syndrome"]
-        gamma_tensor = tensors["gamma"]
-        check_ok_tensor = tensors["check_ok"]
-        best_weights_tensor = tensors["best_weights"]
-        best_errors_tensor = tensors["best_errors"]
-        valid_solutions_tensor = tensors["valid_solutions"]
-        found_count_tensor = tensors["found_count"]
-        all_done_flag_tensor = tensors["all_done_flag"]
-        sought_solutions_tensor = tensors["sought_solutions"]
-        first_iter_tensor = tensors["first_iter"]
-
-        # Cache graph pointers
-        chk_ptr = graph.chk_ptr
-        chk_edges = graph.chk_edges
-        var_ptr = graph.var_ptr
-        var_edges = graph.var_edges
-        edge_var = graph.edge_var
-
-        # For B=1, ensure active[0] is always 1 (lane is always active)
-        if B == 1:
-            active_tensor[0] = 1
-
-        t = start_iter
-        all_done = False
-
-        while t < start_iter + max_iter and not all_done:
-            # Phase 1: C2V (grid-stride kernel with batch-organized pattern for better cache locality)
-            c2v_min_sum_grid_stride_kernel[grid](
-                mu_tensor,
-                nu_tensor,
-                chk_ptr,
-                chk_edges,
-                var_ptr,
-                var_edges,
-                edge_var,
-                lam_tensor,
-                posterior_tensor,
-                hard_dec_tensor,
-                syndrome_tensor,
-                log_prior_ratios,
-                gamma_tensor,
-                active_tensor,
-                check_ok_tensor,
-                best_weights_tensor,
-                best_errors_tensor,
-                valid_solutions_tensor,
-                found_count_tensor,
-                wj_gpu,
-                B=B,
-                C=C_val,
-                V=V_val,
-                E=E_val,
-                iteration=t,
-                alpha_base=alpha_base,
-                alpha_scaling=alpha_scaling,
-                use_alpha=use_alpha,
-                use_beta=use_beta,
-                beta=beta,
-                in_leg=in_leg_val,
-                dtype_enum=dtype_enum_val,
-                BLOCK_SIZE=block_size,
-                ROWS_PER_CHK=rows_per_chk,
-                ROWS_PER_VAR=rows_per_var,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-
-            # Phase 2: V2C
-            v2c_and_marginals_fused_gamma_kernel[v2c_grid](
-                nu_tensor,
-                mu_tensor,
-                var_ptr,
-                var_edges,
-                lam_tensor,
-                posterior_tensor,
-                hard_dec_tensor,
-                active_tensor,
-                log_prior_ratios,
-                gamma_tensor,
-                B=B,
-                V=V_val,
-                E=E_val,
-                dtype_enum=dtype_enum_val,
-                BLOCK_SIZE=v2c_block_size,
-                ROWS_PER_VAR=v2c_rows,
-                PRIOR_BATCHED=prior_batched,
-                num_warps=v2c_num_warps,
-                num_stages=v2c_num_stages,
-            )
-
-            # Phase 3: Parity
-            parity_from_hard_kernel[parity_grid](
-                hard_dec_tensor,
-                chk_ptr,
-                chk_edges,
-                edge_var,
-                syndrome_tensor,
-                check_ok_tensor,
-                **parity_meta_base,
-                BLOCK_SIZE=parity_block_size,
-                num_warps=parity_num_warps,
-                num_stages=parity_num_stages,
-            )
-
-            # Phase 4: Selection
-            check_and_select_kernel[select_grid](
-                check_ok_tensor,
-                posterior_tensor,
-                hard_dec_tensor,
-                wj_gpu,
-                best_weights_tensor,
-                best_errors_tensor,
-                valid_solutions_tensor,
-                found_count_tensor,
-                active_tensor,
-                B=B,
-                C=C_val,
-                V=V_val,
-                dtype_enum=dtype_enum_val,
-                BLOCK_C=select_block_c,
-                BLOCK_V=select_block_v,
-                NUM_SOLS=int(self.stop_nconv),
-                PRIOR_BATCHED=prior_batched,
-                num_warps=select_num_warps,
-                num_stages=select_num_stages,
-            )
-
-            # Phase 5: Freeze and increment iter_counter
-            freeze_finished_lanes_kernel[(B,)](
-                best_errors_tensor,
-                hard_dec_tensor,
-                gamma_tensor,
-                active_tensor,
-                found_count_tensor,
-                first_iter_tensor,
-                iter_counter_tensor,
-                sought_solutions_tensor,
-                stop_nconv_val,
-                in_leg_val,
-                True,  # count_iteration
-                V_val,
-                all_done_flag_tensor,
-                tensors["arrival_counter"],
-                B,
-            )
-
-            # all-done check is fused into freeze kernel (last-arriving program does reduction)
-            all_done = all_done_flag_tensor.item() != 0
-            if all_done:
-                all_done_flag_tensor.fill_(0)
-                break
-
-            t += 1
-
-        # Get iterations run
-        if B == 1:
-            iterations_run = int(iter_counter_tensor[0].item())
-        else:
-            iterations_run = int(iter_counter_tensor.max().item())
-
-        # Update active indices
-        if B == 1:
-            active_idx = torch.tensor([0], dtype=torch.int32, device=tensors["active"].device)
-            B_active = 1
-        else:
-            active_mask = tensors["active"] != 0
-            active_idx = torch.where(active_mask)[0].to(torch.int32)
-            B_active = int(active_idx.shape[0])
-
-        if all_done:
-            tensors["in_leg"].fill_(0)
-
-        return active_idx, B_active, all_done, iterations_run
-
     def _decode_loop_single_gpu(
         self,
         syndromes: torch.Tensor,
@@ -4121,40 +3145,35 @@ class RelayBPDecoder:
         tensors["sought_solutions"].fill_(1)
 
         # Initialize messages (Rust-compatible: nu=zero, mu=priors)
-        if self.cfg.perf == "throughput":
-            # Rust: initialize_check_to_variable() -> nu = zero
-            # Rust: initialize_variable_to_check() -> mu = log_prior_ratios
-            self._launch_init_messages_with_priors_EB(
-                tensors["muT"],
-                tensors["nuT"],
+        # Rust: initialize_check_to_variable() -> nu = zero
+        # Rust: initialize_variable_to_check() -> mu = log_prior_ratios
+        self._launch_init_messages_with_priors_EB(
+            tensors["muT"],
+            tensors["nuT"],
+            B,
+            graph=graph,
+            log_prior_ratios=log_prior_ratios,
+            gpu_idx=gpu_idx,
+            prior_batched=prior_batched,
+        )
+        # Delta-trick: initialize L to current marginals (lam_mixed + sum(nu)) for this phase
+        # by running one standard V2C pass, then copying posterior_ratios -> L.
+        if self._use_delta_trick:
+            self._launch_v2c_btile(
+                tensors,
                 B,
+                write_hard=True,
+                active_idx=None,
+                B_active=None,
                 graph=graph,
                 log_prior_ratios=log_prior_ratios,
                 gpu_idx=gpu_idx,
+                block_vars=None,
+                block_var_ptr=None,
+                block_idx=-1,
                 prior_batched=prior_batched,
             )
-            # Delta-trick: initialize L to current marginals (lam_mixed + sum(nu)) for this phase
-            # by running one standard V2C pass, then copying posterior_ratios -> L.
-            if self._use_delta_trick:
-                self._launch_v2c_btile(
-                    tensors,
-                    B,
-                    write_hard=True,
-                    active_idx=None,
-                    B_active=None,
-                    graph=graph,
-                    log_prior_ratios=log_prior_ratios,
-                    gpu_idx=gpu_idx,
-                    block_vars=None,
-                    block_var_ptr=None,
-                    block_idx=-1,
-                    prior_batched=prior_batched,
-                )
-                tensors["L"].copy_(tensors["posterior_ratios"])
-        else:
-            self._launch_init_kernel(
-                tensors, B, graph=graph, log_prior_ratios=log_prior_ratios, gpu_idx=gpu_idx
-            )
+            tensors["L"].copy_(tensors["posterior_ratios"])
 
         # Pre-iterations (T0) with uniform gamma0 (ordered memory phase)
         if self.algo == "plain":
@@ -4172,44 +3191,32 @@ class RelayBPDecoder:
         tensors["valid_solutions"].fill_(0)
 
         # Initialize active_idx for pre-iter loop (all lanes start active)
-        if self.cfg.perf == "throughput":
-            if B == 1:
-                # For B=1, skip compaction - lane is always active
-                device_str = self._device_strs[self.device_ids[gpu_idx]]
-                active_idx = torch.tensor([0], dtype=torch.int32, device=device_str)
-                B_active = 1
-                # Ensure active[0] is 1 (should already be, but be explicit)
-                tensors["active"][0] = 1
-                # Store old count for device-side comparison (though we won't use it for B=1)
-                tensors["old_active_count"].fill_(1)
-            else:
-                active_idx, B_active = self._compact_active_indices_on_device(tensors, B, gpu_idx)
-                # Store old count for device-side comparison
-                tensors["old_active_count"].fill_(B_active)
-                if self._msg_slot and 0 < B_active < B:
-                    # Slot layout: messages of the active lanes go to their slot columns.
-                    self._launch_init_messages_with_priors_EB(
-                        tensors["muT"],
-                        tensors["nuT"],
-                        B,
-                        active_idx=active_idx,
-                        B_active=B_active,
-                        graph=graph,
-                        log_prior_ratios=log_prior_ratios,
-                        gpu_idx=gpu_idx,
-                        prior_batched=prior_batched,
-                    )
+        if B == 1:
+            # For B=1, skip compaction - lane is always active
+            device_str = self._device_strs[self.device_ids[gpu_idx]]
+            active_idx = torch.tensor([0], dtype=torch.int32, device=device_str)
+            B_active = 1
+            # Ensure active[0] is 1 (should already be, but be explicit)
+            tensors["active"][0] = 1
+            # Store old count for device-side comparison (though we won't use it for B=1)
+            tensors["old_active_count"].fill_(1)
         else:
-            # Non-throughput mode: all lanes are active initially
-            device_str = f"cuda:{gpu_idx}"
-            if B == 1:
-                # For B=1, use simple [0] tensor and ensure active[0] is 1
-                active_idx = torch.tensor([0], dtype=torch.int32, device=device_str)
-                B_active = 1
-                tensors["active"][0] = 1
-            else:
-                active_idx = torch.arange(B, dtype=torch.int32, device=device_str)
-                B_active = B
+            active_idx, B_active = self._compact_active_indices_on_device(tensors, B, gpu_idx)
+            # Store old count for device-side comparison
+            tensors["old_active_count"].fill_(B_active)
+            if self._msg_slot and 0 < B_active < B:
+                # Slot layout: messages of the active lanes go to their slot columns.
+                self._launch_init_messages_with_priors_EB(
+                    tensors["muT"],
+                    tensors["nuT"],
+                    B,
+                    active_idx=active_idx,
+                    B_active=B_active,
+                    graph=graph,
+                    log_prior_ratios=log_prior_ratios,
+                    gpu_idx=gpu_idx,
+                    prior_batched=prior_batched,
+                )
 
         # Store in_leg as Python variable to avoid .item() calls in hot loop
         in_leg_python = True  # We're in pre-iter phase
@@ -4223,11 +3230,13 @@ class RelayBPDecoder:
         # Pre-iterations loop
         # Use C2V grid-stride kernel for default mode (batch-organized pattern, much faster)
         pre_iter_count = self.pre_iter if pre_iter_override is None else int(pre_iter_override)
-        if self.cfg.perf == "default":
+        # Throughput mode: per-iteration loop
+        c2v_ahead = False
+        for t in range(pre_iter_count):
             tensors["in_leg"].fill_(1)
-            active_idx, B_active, all_done, iterations_run = self._run_bp_iterations_grid_stride(
-                0,
-                pre_iter_count,
+            skip_sync = (t + 1) % self._done_check_interval != 0 and t != pre_iter_count - 1
+            active_idx, B_active, all_done = self._run_bp_iteration(
+                t,
                 tensors,
                 B,
                 active_idx,
@@ -4239,38 +3248,17 @@ class RelayBPDecoder:
                 force_hard=True,
                 prior_batched=prior_batched,
                 wj_override=wj_override,
+                skip_all_done_sync=skip_sync,
+                c2v_pre_launched=c2v_ahead,
+                prelaunch_next_c2v=self._overlap and skip_sync and t + 1 < pre_iter_count,
             )
-            # Update iteration counters (iteration-fused method handles this internally)
-        else:
-            # Throughput mode: per-iteration loop
-            c2v_ahead = False
-            for t in range(pre_iter_count):
-                tensors["in_leg"].fill_(1)
-                skip_sync = (t + 1) % self._done_check_interval != 0 and t != pre_iter_count - 1
-                active_idx, B_active, all_done = self._run_bp_iteration(
-                    t,
-                    tensors,
-                    B,
-                    active_idx,
-                    B_active,
-                    graph,
-                    log_prior_ratios,
-                    gpu_idx,
-                    in_leg_python,
-                    force_hard=True,
-                    prior_batched=prior_batched,
-                    wj_override=wj_override,
-                    skip_all_done_sync=skip_sync,
-                    c2v_pre_launched=c2v_ahead,
-                    prelaunch_next_c2v=self._overlap and skip_sync and t + 1 < pre_iter_count,
-                )
-                c2v_ahead = self._overlap and skip_sync and t + 1 < pre_iter_count
-                if all_done:
-                    break
-                if not skip_sync:
-                    active_idx, B_active = self._maybe_recompact(tensors, B, active_idx, B_active)
+            c2v_ahead = self._overlap and skip_sync and t + 1 < pre_iter_count
+            if all_done:
+                break
+            if not skip_sync:
+                active_idx, B_active = self._maybe_recompact(tensors, B, active_idx, B_active)
 
-        # Parity and selection already ran after the last pre-iteration, in both perf modes.
+        # Parity and selection already ran after the last pre-iteration.
         # With pre_iter_count == 0 no iteration has run yet; relay leg 1 overwrites this.
         if self.unconverged_correction == "first_leg":
             tensors["first_leg_hard_dec"].copy_(tensors["hard_dec"])
@@ -4382,119 +3370,92 @@ class RelayBPDecoder:
             # keeping current beliefs (lambda_) carried over
             # Rust: initialize_check_to_variable() -> nu = zero
             # Rust: initialize_variable_to_check() -> mu = log_prior_ratios
-            if self.cfg.perf == "throughput":
-                # Always reset messages between legs per Relay-BP spec
-                # Compute active_idx once for the first iteration of the leg
-                if B == 1:
-                    # For B=1, skip compaction - lane is always active
-                    device_str = self._device_strs[self.device_ids[gpu_idx]]
-                    active_idx = torch.tensor([0], dtype=torch.int32, device=device_str)
-                    B_active = 1
-                    # Ensure active[0] is 1 (should already be, but be explicit)
-                    tensors["active"][0] = 1
-                    # Store old count for device-side comparison (though we won't use it for B=1)
-                    tensors["old_active_count"].fill_(1)
-                else:
-                    active_idx, B_active = self._compact_active_indices_on_device(
-                        tensors, B, gpu_idx
-                    )
-                    # Update old count for device-side comparison
-                    tensors["old_active_count"].fill_(B_active)
+            # Always reset messages between legs per Relay-BP spec
+            # Compute active_idx once for the first iteration of the leg
+            if B == 1:
+                # For B=1, skip compaction - lane is always active
+                device_str = self._device_strs[self.device_ids[gpu_idx]]
+                active_idx = torch.tensor([0], dtype=torch.int32, device=device_str)
+                B_active = 1
+                # Ensure active[0] is 1 (should already be, but be explicit)
+                tensors["active"][0] = 1
+                # Store old count for device-side comparison (though we won't use it for B=1)
+                tensors["old_active_count"].fill_(1)
+            else:
+                active_idx, B_active = self._compact_active_indices_on_device(
+                    tensors, B, gpu_idx
+                )
+                # Update old count for device-side comparison
+                tensors["old_active_count"].fill_(B_active)
 
-                # OPTIMIZATION: Only reinitialize messages for ACTIVE lanes (lazy init)
-                # This aims to reduce memory traffic when B_active << B
-                # For example, if only 10% of lanes are active, we only write 10% of messages
-                self._launch_init_messages_with_priors_EB(
-                    tensors["muT"],
-                    tensors["nuT"],
+            # OPTIMIZATION: Only reinitialize messages for ACTIVE lanes (lazy init)
+            # This aims to reduce memory traffic when B_active << B
+            # For example, if only 10% of lanes are active, we only write 10% of messages
+            self._launch_init_messages_with_priors_EB(
+                tensors["muT"],
+                tensors["nuT"],
+                B,
+                active_idx=active_idx,
+                B_active=B_active,
+                graph=graph,
+                log_prior_ratios=log_prior_ratios,
+                gpu_idx=gpu_idx,
+                prior_batched=prior_batched,
+            )
+            # Re-initialize L for delta-trick to current marginals (lam_mixed + sum(nu)) for this leg.
+            if self._use_delta_trick:
+                self._launch_v2c_btile(
+                    tensors,
                     B,
+                    write_hard=True,
                     active_idx=active_idx,
                     B_active=B_active,
                     graph=graph,
                     log_prior_ratios=log_prior_ratios,
                     gpu_idx=gpu_idx,
+                    block_vars=None,
+                    block_var_ptr=None,
+                    block_idx=-1,
                     prior_batched=prior_batched,
                 )
-                # Re-initialize L for delta-trick to current marginals (lam_mixed + sum(nu)) for this leg.
-                if self._use_delta_trick:
-                    self._launch_v2c_btile(
-                        tensors,
-                        B,
-                        write_hard=True,
-                        active_idx=active_idx,
-                        B_active=B_active,
-                        graph=graph,
-                        log_prior_ratios=log_prior_ratios,
-                        gpu_idx=gpu_idx,
-                        block_vars=None,
-                        block_var_ptr=None,
-                        block_idx=-1,
-                        prior_batched=prior_batched,
-                    )
-                    tensors["L"].copy_(tensors["posterior_ratios"])
-            else:
-                self._launch_init_kernel(tensors, B, graph=graph, gpu_idx=gpu_idx)
-                # Non-throughput mode: initialize active_idx for the relay leg
-                # (all lanes start active at the beginning of each leg)
-                device_str = f"cuda:{gpu_idx}"
-                active_idx = torch.arange(B, dtype=torch.int32, device=device_str)
-                B_active = B
+                tensors["L"].copy_(tensors["posterior_ratios"])
 
             # Reset per-set valid flags so only one success can be counted in this set
             tensors["valid_solutions"].fill_(0)
 
             # Relay leg iterations loop
-            if self.cfg.perf == "default":
-                active_idx, B_active, all_done, iterations_run = (
-                    self._run_bp_iterations_grid_stride(
-                        0,
-                        self.set_max_iter,
-                        tensors,
-                        B,
-                        active_idx,
-                        B_active,
-                        graph,
-                        log_prior_ratios,
-                        gpu_idx,
-                        in_leg_python,
-                        force_hard=False,
-                        prior_batched=prior_batched,
-                        wj_override=wj_override,
-                    )
+            # Throughput mode: per-iteration loop (configs cached automatically on first call)
+            c2v_ahead = False
+            for t in range(self.set_max_iter):
+                skip_sync = (
+                    t + 1
+                ) % self._done_check_interval != 0 and t != self.set_max_iter - 1
+                active_idx, B_active, all_done = self._run_bp_iteration(
+                    t,
+                    tensors,
+                    B,
+                    active_idx,
+                    B_active,
+                    graph,
+                    log_prior_ratios,
+                    gpu_idx,
+                    in_leg_python,
+                    force_hard=False,
+                    prior_batched=prior_batched,
+                    wj_override=wj_override,
+                    skip_all_done_sync=skip_sync,
+                    c2v_pre_launched=c2v_ahead,
+                    prelaunch_next_c2v=self._overlap
+                    and skip_sync
+                    and t + 1 < self.set_max_iter,
                 )
-            else:
-                # Throughput mode: per-iteration loop (configs cached automatically on first call)
-                c2v_ahead = False
-                for t in range(self.set_max_iter):
-                    skip_sync = (
-                        t + 1
-                    ) % self._done_check_interval != 0 and t != self.set_max_iter - 1
-                    active_idx, B_active, all_done = self._run_bp_iteration(
-                        t,
-                        tensors,
-                        B,
-                        active_idx,
-                        B_active,
-                        graph,
-                        log_prior_ratios,
-                        gpu_idx,
-                        in_leg_python,
-                        force_hard=False,
-                        prior_batched=prior_batched,
-                        wj_override=wj_override,
-                        skip_all_done_sync=skip_sync,
-                        c2v_pre_launched=c2v_ahead,
-                        prelaunch_next_c2v=self._overlap
-                        and skip_sync
-                        and t + 1 < self.set_max_iter,
+                c2v_ahead = self._overlap and skip_sync and t + 1 < self.set_max_iter
+                if all_done:
+                    break
+                if not skip_sync:
+                    active_idx, B_active = self._maybe_recompact(
+                        tensors, B, active_idx, B_active
                     )
-                    c2v_ahead = self._overlap and skip_sync and t + 1 < self.set_max_iter
-                    if all_done:
-                        break
-                    if not skip_sync:
-                        active_idx, B_active = self._maybe_recompact(
-                            tensors, B, active_idx, B_active
-                        )
 
             # Parity and selection already ran after the last iteration of the leg.
             # The first leg that ran iterations is relay leg 1 when pre_iter_count == 0.
@@ -4578,6 +3539,5 @@ class RelayBPDecoder:
                 "dtype": self.dtype_str,
                 "device": self.device_ids,
                 "algo": self.algo,
-                "perf": self.perf,
             },
         }

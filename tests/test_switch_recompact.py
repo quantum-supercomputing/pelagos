@@ -48,7 +48,7 @@ def _relay(frac: float, B: int, **kw) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=30, num_sets=12, set_max_iter=30, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel="vtile", done_check_interval=2,
+        algo="relay", seed=3, v2c_kernel="vtile", done_check_interval=2,
         recompact_frac=frac, **kw,
     )  # fmt: skip
     return _tensors(dec.decode(_syndromes(H, p, B, seed=B)))
@@ -75,5 +75,5 @@ def test_recompact_frac_validation() -> None:
     for bad in (-0.1, 1.0):
         with pytest.raises(ValueError, match="recompact_frac"):
             RelayBPDecoder(
-                H_csr=H, error_priors=p, algo="relay", perf="throughput", recompact_frac=bad
+                H_csr=H, error_priors=p, algo="relay", recompact_frac=bad
             )

@@ -35,8 +35,6 @@ pytestmark = pytest.mark.skipif(
 
 from pelagos import RelayBPDecoder, RelayDecoder  # noqa: E402
 
-PERFS = ["throughput", "default"]
-
 
 def _problem(C: int = 24, V: int = 40, deg: int = 4, seed: int = 7) -> csr_matrix:
     rng = np.random.default_rng(seed)
@@ -53,11 +51,11 @@ def _syn(B: int, C: int, seed: int = 3) -> np.ndarray:
     return np.random.default_rng(seed).integers(0, 2, size=(B, C)).astype(np.uint8)
 
 
-def _decoder(H: csr_matrix, num_sets: int, perf: str, **kw) -> RelayBPDecoder:
+def _decoder(H: csr_matrix, num_sets: int, **kw) -> RelayBPDecoder:
     kw.setdefault("pre_iter", 4)
     return RelayBPDecoder(
         H, np.full(H.shape[1], 0.06), num_sets=num_sets, set_max_iter=4, gamma0=0.1,
-        stop_nconv=1, device=[0], seed=42, algo="relay", perf=perf, **kw,
+        stop_nconv=1, device=[0], seed=42, algo="relay", **kw,
     )
 
 
@@ -65,27 +63,23 @@ def _to_np(out: dict) -> dict:
     return {k: v.cpu().numpy() if isinstance(v, torch.Tensor) else v for k, v in out.items()}
 
 
-def _decode(H: csr_matrix, syn: np.ndarray, num_sets: int, perf: str, **kw) -> dict:
-    return _to_np(_decoder(H, num_sets, perf, **kw).decode(torch.from_numpy(syn)))
+def _decode(H: csr_matrix, syn: np.ndarray, num_sets: int, **kw) -> dict:
+    return _to_np(_decoder(H, num_sets, **kw).decode(torch.from_numpy(syn)))
 
 
 # --- first_leg (default) --------------------------------------------------------------
-
-
-@pytest.mark.parametrize("perf", PERFS)
-def test_unconverged_shot_returns_leg0_hard_decision(perf):
+def test_unconverged_shot_returns_leg0_hard_decision():
     """With relay legs, a shot with found_count == 0 returns the num_sets=0 decoding."""
     H = _problem()
     syn = _syn(512, H.shape[0])
-    full = _decode(H, syn, num_sets=3, perf=perf)
-    leg0 = _decode(H, syn, num_sets=0, perf=perf)
+    full = _decode(H, syn, num_sets=3)
+    leg0 = _decode(H, syn, num_sets=0)
     never = full["found_count"] == 0
     assert never.sum() > 0, "fixture produced no shot without a solution"
     np.testing.assert_array_equal(full["errors"][never], leg0["errors"][never])
 
 
-@pytest.mark.parametrize("perf", PERFS)
-def test_unconverged_shots_match_rust(perf):
+def test_unconverged_shots_match_rust():
     """Unconverged shots return exactly what the relay-bp Rust reference returns."""
     relay_bp = pytest.importorskip("relay_bp", reason="relay-bp not installed (install the 'rust' extra)")
     H = _problem()
@@ -96,7 +90,7 @@ def test_unconverged_shots_match_rust(perf):
     ).decode_detailed_batch(syn)
     rust_ok = np.array([bool(r.success) for r in rust])
     rust_e = np.stack([np.asarray(r.decoding) for r in rust]).astype(np.uint8)
-    full = _decode(H, syn, num_sets=3, perf=perf)
+    full = _decode(H, syn, num_sets=3)
     both_never = ~rust_ok & (full["found_count"] == 0)
     assert both_never.sum() > 0, "fixture produced no shot unconverged in both decoders"
     np.testing.assert_array_equal(full["errors"][both_never], rust_e[both_never])
@@ -110,19 +104,18 @@ def test_early_exit_unconverged_shot_returns_leg0_hard_decision():
     """
     H = _problem()
     syn = _syn(512, H.shape[0])
-    leg0 = _decode(H, syn, num_sets=0, perf="throughput")
-    leg1 = _decode(H, syn, num_sets=1, perf="throughput")
+    leg0 = _decode(H, syn, num_sets=0)
+    leg1 = _decode(H, syn, num_sets=1)
     u0, u1 = float((leg0["found_count"] == 0).mean()), float((leg1["found_count"] == 0).mean())
     assert u1 < u0, "leg 1 solved no extra shot; the threshold cannot separate the two checks"
-    full = _decode(H, syn, num_sets=3, perf="throughput", fast_max_unconverged_pct=(u0 + u1) / 2)
+    full = _decode(H, syn, num_sets=3, fast_max_unconverged_pct=(u0 + u1) / 2)
     assert len(full["unconverged_indices"]) > 0, "early exit did not trigger"
     never = full["found_count"] == 0
     assert never.sum() > 0, "fixture produced no shot without a solution"
     np.testing.assert_array_equal(full["errors"][never], leg0["errors"][never])
 
 
-@pytest.mark.parametrize("perf", PERFS)
-def test_pre_iter_zero_returns_relay_leg1_hard_decision(perf):
+def test_pre_iter_zero_returns_relay_leg1_hard_decision():
     """pre_iter=0: a shot with found_count == 0 returns the hard decision after relay leg 1.
 
     The reference is the same decoder with num_sets=1 and "last_leg", whose last leg is
@@ -131,20 +124,19 @@ def test_pre_iter_zero_returns_relay_leg1_hard_decision(perf):
     """
     H = _problem()
     syn = _syn(512, H.shape[0])
-    full = _decode(H, syn, num_sets=3, perf=perf, pre_iter=0)
-    leg1 = _decode(H, syn, num_sets=1, perf=perf, pre_iter=0, unconverged_correction="last_leg")
+    full = _decode(H, syn, num_sets=3, pre_iter=0)
+    leg1 = _decode(H, syn, num_sets=1, pre_iter=0, unconverged_correction="last_leg")
     never = full["found_count"] == 0
     assert never.sum() > 0, "fixture produced no shot without a solution"
     np.testing.assert_array_equal(full["errors"][never], leg1["errors"][never])
     assert full["errors"][never].any(axis=1).any()
 
 
-@pytest.mark.parametrize("perf", PERFS)
-def test_converged_shots_still_satisfy_the_syndrome(perf):
+def test_converged_shots_still_satisfy_the_syndrome():
     """Shots with a solution keep their best solution, which satisfies H e = s."""
     H = _problem()
     syn = _syn(512, H.shape[0])
-    full = _decode(H, syn, num_sets=3, perf=perf)
+    full = _decode(H, syn, num_sets=3)
     solved = full["found_count"] > 0
     assert solved.sum() > 0, "fixture produced no solved shot"
     e = full["errors"][solved].astype(np.int64)
@@ -152,10 +144,7 @@ def test_converged_shots_still_satisfy_the_syndrome(perf):
 
 
 # --- last_leg ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("perf", PERFS)
-def test_last_leg_unconverged_shot_returns_final_hard_decision(perf):
+def test_last_leg_unconverged_shot_returns_final_hard_decision():
     """last_leg: a shot with found_count == 0 returns the decoder's hard_dec after the last leg.
 
     The reference is the decoder's ``hard_dec`` device tensor read after ``decode`` returns,
@@ -164,10 +153,10 @@ def test_last_leg_unconverged_shot_returns_final_hard_decision(perf):
     """
     H = _problem()
     syn = _syn(512, H.shape[0])
-    dec = _decoder(H, num_sets=3, perf=perf, unconverged_correction="last_leg")
+    dec = _decoder(H, num_sets=3, unconverged_correction="last_leg")
     full = _to_np(dec.decode(torch.from_numpy(syn)))
     final_hard = dec._device_tensors_per_gpu[0][syn.shape[0]]["hard_dec"].cpu().numpy()
-    leg0 = _decode(H, syn, num_sets=0, perf=perf)
+    leg0 = _decode(H, syn, num_sets=0)
     never = full["found_count"] == 0
     assert never.sum() > 0, "fixture produced no shot without a solution"
     np.testing.assert_array_equal(full["errors"][never], final_hard[never])
@@ -182,11 +171,11 @@ def test_last_leg_early_exit_returns_leg1_hard_decision():
     """
     H = _problem()
     syn = _syn(512, H.shape[0])
-    leg0 = _decode(H, syn, num_sets=0, perf="throughput")
-    leg1 = _decode(H, syn, num_sets=1, perf="throughput", unconverged_correction="last_leg")
+    leg0 = _decode(H, syn, num_sets=0)
+    leg1 = _decode(H, syn, num_sets=1, unconverged_correction="last_leg")
     u0, u1 = float((leg0["found_count"] == 0).mean()), float((leg1["found_count"] == 0).mean())
     assert u1 < u0, "leg 1 solved no extra shot; the threshold cannot separate the two checks"
-    full = _decode(H, syn, num_sets=3, perf="throughput",
+    full = _decode(H, syn, num_sets=3,
                    fast_max_unconverged_pct=(u0 + u1) / 2, unconverged_correction="last_leg")
     assert len(full["unconverged_indices"]) > 0, "early exit did not trigger"
     never = full["found_count"] == 0
@@ -196,23 +185,20 @@ def test_last_leg_early_exit_returns_leg1_hard_decision():
 
 
 # --- configuration --------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("perf", PERFS)
-def test_default_is_first_leg(perf):
+def test_default_is_first_leg():
     """Without the argument the decoder uses first_leg and decodes identically."""
     H = _problem()
     syn = _syn(256, H.shape[0])
-    assert _decoder(H, num_sets=3, perf=perf).unconverged_correction == "first_leg"
-    a = _decode(H, syn, num_sets=3, perf=perf)
-    b = _decode(H, syn, num_sets=3, perf=perf, unconverged_correction="first_leg")
+    assert _decoder(H, num_sets=3).unconverged_correction == "first_leg"
+    a = _decode(H, syn, num_sets=3)
+    b = _decode(H, syn, num_sets=3, unconverged_correction="first_leg")
     np.testing.assert_array_equal(a["errors"], b["errors"])
 
 
 def test_invalid_unconverged_correction_raises():
     """An unknown value raises ValueError naming the allowed values."""
     with pytest.raises(ValueError, match="first_leg.*last_leg"):
-        _decoder(_problem(), num_sets=3, perf="throughput", unconverged_correction="x")
+        _decoder(_problem(), num_sets=3, unconverged_correction="x")
 
 
 @pytest.mark.parametrize("mode", ["first_leg", "last_leg"])

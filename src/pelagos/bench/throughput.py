@@ -37,7 +37,6 @@ RELAY_DEFAULTS: dict[str, Any] = {
     "gamma_dist_interval": (-0.24, 0.66),
     "stop_nconv": 5,
     "algo": "relay",
-    "perf": "throughput",
     "data_type": "float32",
     "seed": 1234,
 }

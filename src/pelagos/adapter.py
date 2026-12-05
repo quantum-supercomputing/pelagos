@@ -36,6 +36,9 @@ except Exception:
 
 from .decoder import RelayBPDecoder as TritonDecoder
 
+# backend_config keys of removed decoder options; passing one raises ValueError.
+_REMOVED_BACKEND_KEYS = frozenset({"perf"})
+
 
 # Upper bound on the float64 copy of a row block made by _decoding_weights.
 _WEIGHTS_BLOCK_BYTES = 256 * 1024**2
@@ -143,7 +146,7 @@ class RelayDecoder:
             - ``msl_config``: Min-sum configuration dict (error_priors, alpha, gamma0, ...)
             - ``relay_config``: Relay-BP configuration dict
             - ``data_type``: decoder numeric type ("float", "float32", "int", ...)
-            - ``backend_config``: Triton backend-specific knobs (dtype, perf, device, fast_max_unconverged_pct, ...)
+            - ``backend_config``: Triton backend-specific knobs (dtype, device, fast_max_unconverged_pct, ...)
         """
         if msl_config is None or relay_config is None:
             raise ValueError("msl_config and relay_config must be provided to Triton RelayDecoder")
@@ -151,6 +154,12 @@ class RelayDecoder:
         msl_config = dict(msl_config)
         relay_config = dict(relay_config)
         backend_config = dict(backend_config or {})
+        removed = sorted(set(backend_config) & _REMOVED_BACKEND_KEYS)
+        if removed:
+            raise ValueError(
+                f"backend_config keys {removed} were removed: the decoder always runs the "
+                "throughput kernels"
+            )
 
         # Min-sum / memory configuration
         error_priors = msl_config.get("error_priors")
@@ -192,7 +201,6 @@ class RelayDecoder:
             raise ValueError(f"Unsupported data_type for Triton backend: {data_type_cfg!r}")
         self.data_type = data_type_cfg
 
-        perf = backend_config.get("perf", "throughput")
         device = backend_config.get("device", (0,))
         # Normalize device specification so that the underlying Triton decoder
         # always sees a type it can handle. Its _parse_device_spec expects a
@@ -260,7 +268,6 @@ class RelayDecoder:
             gamma_draw=gamma_draw,
             bitpack_output=bitpack_output,
             algo=algo,
-            perf=perf,
             alpha_iteration_scaling_factor=float(alpha_iteration_scaling_factor),
             explicit_gammas=explicit_gammas,
             gamma_dist_interval_by_error=gamma_dist_interval_by_error,

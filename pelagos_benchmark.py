@@ -234,12 +234,6 @@ def parse_args():
     # Mode parameter
     parser.add_argument("--mode", choices=["relay", "plain"], default="relay")
     parser.add_argument(
-        "--perf",
-        choices=["default", "throughput"],
-        default="default",
-        help="Kernel execution path (default=row-wise)",
-    )
-    parser.add_argument(
         "--data-type",
         dest="data_type",
         choices=["float16", "float32", "float64"],
@@ -469,7 +463,6 @@ def run_relay_bp_experiment(
     parallel=True,
     seed=0,
     backend: str | None = None,
-    perf: str = "default",
     data_type: str = "float32",
     export_matrices: bool = False,
 ):
@@ -495,7 +488,6 @@ def run_relay_bp_experiment(
         parallel=parallel,
         seed=seed,
         backend=backend,
-        perf=perf,
         data_type=data_type,
         export_matrices=export_matrices,
     )
@@ -532,7 +524,6 @@ def run_bp_experiment_core(
     parallel=True,
     seed=0,
     backend: str | None = None,
-    perf: str = "default",
     data_type: str = "fp32",
     export_matrices: bool = False,
     debug: bool = False,
@@ -767,7 +758,6 @@ def run_bp_experiment_core(
         "stim_seed": seed,
         # Determinism-affecting runtime knobs
         "backend": backend,
-        "perf": perf,
         "data_type": data_type,
         "batch": int(batch),
         "target_errors": int(target_errors),
@@ -882,7 +872,6 @@ def run_bp_experiment_core(
 
             backend_config = {
                 "data_type": data_type,
-                "perf": perf,
                 "device": device_spec,
                 "algo": "relay",
                 "scheduling": scheduling,
@@ -975,7 +964,6 @@ def run_bp_experiment_core(
             }
             backend_config_plain = {
                 "data_type": data_type,
-                "perf": perf,
                 "device": device_spec,
                 "algo": "plain",
                 "scheduling": scheduling,  # Also support layered for plain mode
@@ -1041,7 +1029,6 @@ def run_bp_experiment_core(
                     dem=dem,
                     backend=backend,
                     algo="relay",
-                    perf=perf,
                     dtype=data_type,
                     pre_iter=1,
                     num_sets=0,
@@ -1063,7 +1050,6 @@ def run_bp_experiment_core(
                     dem=dem,
                     backend=backend,
                     algo="plain",
-                    perf=perf,
                     dtype=data_type,
                     pre_iter=1,
                     num_sets=0,
@@ -1859,7 +1845,6 @@ def run_plain_bp_experiment(
     parallel=True,
     seed=0,
     backend: str | None = None,
-    perf: str = "default",
     algo: str = "plain",
     dtype: str = "fp16",
 ):
@@ -1885,7 +1870,6 @@ def run_plain_bp_experiment(
         parallel=parallel,
         seed=seed,
         backend=backend,
-        perf=perf,
         data_type=dtype,
     )
 
@@ -1912,7 +1896,6 @@ def main():
     log.info(f"  Error Rate: {args.error_rate}")
     log.info(f"  Basis: {args.basis}")
     log.info(f"  Mode: {args.mode}")
-    log.info(f"  Perf: {args.perf}")
     log.info(f"  Backend: {args.backend or 'rust'}")
     log.info(f"  Data type: {args.data_type}")
 
@@ -2039,7 +2022,6 @@ def main():
         parallel=args.parallel,
         seed=args.seed,
         backend=args.backend,
-        perf=args.perf,
         data_type=args.data_type,
         debug=args.debug,
         export_matrices=args.export_matrices,

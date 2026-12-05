@@ -300,20 +300,20 @@ def test_adapter_passes_gamma_draw(mode):
 # --- iteration counts match Rust ----------------------------------------------------------
 
 
-def _triton(H, priors, perf, pre_iter, num_sets, set_max_iter) -> RelayBPDecoder:
+def _triton(H, priors, pre_iter, num_sets, set_max_iter) -> RelayBPDecoder:
     return RelayBPDecoder(
         H, priors, pre_iter=pre_iter, num_sets=num_sets, set_max_iter=set_max_iter,
         stop_nconv=1, gamma0=GAMMA0, gamma_dist_interval=GAMMA_INTERVAL, device=[0],
-        seed=7, algo="relay", perf=perf,
+        seed=7, algo="relay",
     )
 
 
-def _rust_and_triton(case, perf: str, pre_iter: int):
+def _rust_and_triton(case, pre_iter: int):
     """Success and iterations per shot from Rust and Triton, pre-iterations only."""
     H, priors, S = case
     rust = _rust_relay(H, priors, pre_iter=pre_iter, num_sets=0, set_max_iter=20,
                        stop_nconv=1).decode_detailed_batch(S)
-    out = _triton(H, priors, perf, pre_iter, 0, 20).decode(torch.from_numpy(S))
+    out = _triton(H, priors, pre_iter, 0, 20).decode(torch.from_numpy(S))
     return (
         np.array([bool(r.success) for r in rust]),
         np.array([int(r.iterations) for r in rust]),
@@ -322,28 +322,26 @@ def _rust_and_triton(case, perf: str, pre_iter: int):
     )
 
 
-@pytest.mark.parametrize("perf", ["default", "throughput"])
 @pytest.mark.parametrize("pre_iter", [3, 10, 30])
-def test_pre_iterations_count_matches_rust_per_shot(regular_case, perf, pre_iter):
+def test_pre_iterations_count_matches_rust_per_shot(regular_case, pre_iter):
     """Without relay legs, iterations equal Rust's on every shot both decoders agree on."""
-    rust_ok, rust_it, tri_ok, tri_it = _rust_and_triton(regular_case, perf, pre_iter)
+    rust_ok, rust_it, tri_ok, tri_it = _rust_and_triton(regular_case, pre_iter)
     agree = rust_ok == tri_ok
     assert agree.mean() > 0.95
     assert rust_ok[agree].any() and not rust_ok[agree].all()
     assert tri_it[agree].tolist() == rust_it[agree].tolist()
 
 
-@pytest.mark.parametrize("perf", ["default", "throughput"])
 @pytest.mark.parametrize("pre_iter", [3, 10, 30])
-def test_pre_iterations_success_matches_rust_per_shot(regular_case, perf, pre_iter):
+def test_pre_iterations_success_matches_rust_per_shot(regular_case, pre_iter):
     """The same shots converge as with Rust."""
-    rust_ok, _, tri_ok, _ = _rust_and_triton(regular_case, perf, pre_iter)
+    rust_ok, _, tri_ok, _ = _rust_and_triton(regular_case, pre_iter)
     assert tri_ok.tolist() == rust_ok.tolist()
 
 
 @pytest.mark.parametrize("pre_iter", [1, 3])
 def test_throughput_posterior_after_pre_iterations_matches_rust(regular_case, pre_iter):
-    """perf="throughput": the posterior after pre_iter iterations equals Rust's.
+    """The posterior after pre_iter iterations equals Rust's.
 
     Compared on shots neither decoder has converged on, since a converged lane stops
     updating its posterior.
@@ -351,7 +349,7 @@ def test_throughput_posterior_after_pre_iterations_matches_rust(regular_case, pr
     H, priors, S = regular_case
     rust = _rust_relay(H, priors, pre_iter=pre_iter, num_sets=0, set_max_iter=20,
                        stop_nconv=1).decode_detailed_batch(S)
-    out = _triton(H, priors, "throughput", pre_iter, 0, 20).decode(
+    out = _triton(H, priors, pre_iter, 0, 20).decode(
         torch.from_numpy(S),
         skip_relay_legs=True,
         pre_iter_override=pre_iter,
@@ -364,11 +362,10 @@ def test_throughput_posterior_after_pre_iterations_matches_rust(regular_case, pr
     np.testing.assert_allclose(tri_post, rust_post, rtol=1e-5, atol=1e-4)
 
 
-@pytest.mark.parametrize("perf", ["default", "throughput"])
-def test_never_converged_shot_counts_every_iteration(regular_case, perf):
+def test_never_converged_shot_counts_every_iteration(regular_case):
     """A shot that never converges reports pre_iter + num_sets * set_max_iter."""
     H, priors, S = regular_case
-    out = _triton(H, priors, perf, 30, 5, 20).decode(torch.from_numpy(S))
+    out = _triton(H, priors, 30, 5, 20).decode(torch.from_numpy(S))
     never = out["found_count"].cpu() == 0
     assert bool(never.any())
     assert set(out["iterations"].cpu()[never].tolist()) == {30 + 5 * 20}
@@ -390,38 +387,28 @@ def gamma_case():
     return H, priors, gammas
 
 
-def _explicit_decoder(H, priors, gammas, perf: str, stop_nconv: int) -> RelayBPDecoder:
+def _explicit_decoder(H, priors, gammas, stop_nconv: int) -> RelayBPDecoder:
     return RelayBPDecoder(
         H, priors, pre_iter=10, num_sets=_EG_NUM_SETS, set_max_iter=15, stop_nconv=stop_nconv,
-        gamma0=GAMMA0, device=[0], seed=7, algo="relay", perf=perf, explicit_gammas=gammas,
+        gamma0=GAMMA0, device=[0], seed=7, algo="relay", explicit_gammas=gammas,
     )
 
 
-@pytest.mark.parametrize("perf", ["default", "throughput"])
-def test_each_leg_uses_rust_row(gamma_case, perf, monkeypatch):
+def test_each_leg_uses_rust_row(gamma_case, monkeypatch):
     """Leg L starts with memory strengths explicit_gammas[(L + 1) % K]."""
     H, priors, gammas = gamma_case
     E = (np.random.default_rng(8).random((1, H.shape[1])) < 0.15).astype(np.uint8)
     S = torch.from_numpy(((H @ E.T) % 2).T.astype(np.uint8))
     seen: list[np.ndarray] = []
-    if perf == "throughput":
-        orig_it = dmod.RelayBPDecoder._run_bp_iteration
+    orig_it = dmod.RelayBPDecoder._run_bp_iteration
 
-        def per_iteration(self, t, tensors, *args, **kwargs):
-            if t == 0:
-                seen.append(tensors["gamma"][0].float().cpu().numpy().copy())
-            return orig_it(self, t, tensors, *args, **kwargs)
-
-        monkeypatch.setattr(dmod.RelayBPDecoder, "_run_bp_iteration", per_iteration)
-    else:
-        orig_gs = dmod.RelayBPDecoder._run_bp_iterations_grid_stride
-
-        def per_phase(self, start_iter, max_iter, tensors, *args, **kwargs):
+    def per_iteration(self, t, tensors, *args, **kwargs):
+        if t == 0:
             seen.append(tensors["gamma"][0].float().cpu().numpy().copy())
-            return orig_gs(self, start_iter, max_iter, tensors, *args, **kwargs)
+        return orig_it(self, t, tensors, *args, **kwargs)
 
-        monkeypatch.setattr(dmod.RelayBPDecoder, "_run_bp_iterations_grid_stride", per_phase)
-    out = _explicit_decoder(H, priors, gammas, perf, stop_nconv=1).decode(S)
+    monkeypatch.setattr(dmod.RelayBPDecoder, "_run_bp_iteration", per_iteration)
+    out = _explicit_decoder(H, priors, gammas, stop_nconv=1).decode(S)
     assert int(out["found_count"][0]) == 0, "the shot must not converge, so every leg runs"
     legs = seen[1:]  # seen[0] is the pre-iteration phase (uniform gamma0)
     assert len(legs) == _EG_NUM_SETS
@@ -429,9 +416,8 @@ def test_each_leg_uses_rust_row(gamma_case, perf, monkeypatch):
         np.testing.assert_allclose(g, gammas[(leg + 1) % _EG_K].astype(np.float32), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("perf", ["default", "throughput"])
 @pytest.mark.parametrize("stop_nconv", [1, 3])
-def test_legs_agree_with_rust(gamma_case, perf, stop_nconv):
+def test_legs_agree_with_rust(gamma_case, stop_nconv):
     """With relay legs and explicit gammas: success and iterations agree with Rust on most shots."""
     H, priors, gammas = gamma_case
     V = H.shape[1]
@@ -440,7 +426,7 @@ def test_legs_agree_with_rust(gamma_case, perf, stop_nconv):
     S = ((H @ E.T) % 2).T.astype(np.uint8)
     rust = _rust_relay(H, priors, pre_iter=10, num_sets=_EG_NUM_SETS, set_max_iter=15,
                        stop_nconv=stop_nconv, explicit_gammas=gammas).decode_detailed_batch(S)
-    out = _explicit_decoder(H, priors, gammas, perf, stop_nconv).decode(torch.from_numpy(S))
+    out = _explicit_decoder(H, priors, gammas, stop_nconv).decode(torch.from_numpy(S))
     rust_ok = np.array([bool(r.success) for r in rust])
     rust_it = np.array([int(r.iterations) for r in rust])
     tri_ok = out["found_count"].cpu().numpy() > 0

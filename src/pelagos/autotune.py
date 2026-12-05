@@ -594,24 +594,6 @@ def _make_configs(space: dict[str, list[int]], cap: int | None = None) -> list[t
     return out
 
 
-def build_c2v_configs() -> list[triton.Config]:
-    bs = _parse_list("RELAY_SWEEP_C2V_BLOCK", [1, 2, 4, 8, 16])
-    r = _parse_list("RELAY_SWEEP_ROWS_PER_CHK", [1, 2, 4, 8])
-    wp = _parse_list("RELAY_SWEEP_C2V_WARPS", [1, 2, 4])
-    st = _parse_list("RELAY_SWEEP_C2V_STAGES", [1, 2])
-    space = {"BLOCK_SIZE": bs, "ROWS_PER_CHK": r, "num_warps": wp, "num_stages": st}
-    return _make_configs(space)
-
-
-def build_v2c_configs() -> list[triton.Config]:
-    bs = _parse_list("RELAY_SWEEP_V2C_BLOCK", [1, 2, 4, 8, 16, 32])
-    r = _parse_list("RELAY_SWEEP_ROWS_PER_VAR", [1, 2, 4, 8])
-    wp = _parse_list("RELAY_SWEEP_V2C_WARPS", [1, 2, 4])
-    st = _parse_list("RELAY_SWEEP_V2C_STAGES", [1, 2])
-    space = {"BLOCK_SIZE": bs, "ROWS_PER_VAR": r, "num_warps": wp, "num_stages": st}
-    return _make_configs(space)
-
-
 def build_c2v_btile_configs() -> list[triton.Config]:
     """Configs for C2V BTILE kernels (check-major, dimension ~C).
 
@@ -754,46 +736,3 @@ def build_init_messages_configs() -> list[triton.Config]:
     return _make_configs(space)
 
 
-def build_c2v_grid_stride_configs() -> list[triton.Config]:
-    """Build autotune configurations for c2v_min_sum_grid_stride_kernel.
-
-    This kernel only performs the C2V (check-to-variable) phase to ensure
-    memory consistency. V2C, parity, and selection phases run in separate kernel launches
-    after this kernel completes, providing implicit barriers (kernel launch completion)
-    between phases.
-
-    This kernel uses grid-stride parallelism (like CUDA) to split work across SMs efficiently.
-
-    We tune:
-    - BLOCK_SIZE: Vectorization block size for memory operations
-    - num_warps: Number of warps per program
-    - num_stages: Pipeline stages
-    - ROWS_PER_CHK: Number of checks processed per program (default: 1 for grid-stride)
-    - ROWS_PER_VAR: Number of vars processed per program (default: 1, unused in C2V-only)
-
-    Environment overrides (kept for backward compatibility):
-      - RELAY_SWEEP_ITERATION_FUSED_BLOCK: comma list for BLOCK_SIZE (default: 16,32,64,128)
-      - RELAY_SWEEP_ITERATION_FUSED_WARPS: comma list for num_warps (default: 1,2,4,8)
-      - RELAY_SWEEP_ITERATION_FUSED_STAGES: comma list for num_stages (default: 1,2,3)
-      - RELAY_SWEEP_ITERATION_FUSED_ROWS_CHK: comma list for ROWS_PER_CHK (default: 1,2,4,8)
-      - RELAY_SWEEP_ITERATION_FUSED_ROWS_VAR: comma list for ROWS_PER_VAR (default: 1,2,4,8)
-
-    Note: For small matrices, ROWS_PER_CHK=1 maximizes parallelism. For huge matrices,
-    ROWS_PER_CHK>1 can improve cache locality and reduce overhead. The autotuner will
-    select the optimal value based on actual performance.
-    """
-    bs = _parse_list("RELAY_SWEEP_ITERATION_FUSED_BLOCK", [16, 32, 64, 128])
-    wp = _parse_list("RELAY_SWEEP_ITERATION_FUSED_WARPS", [1, 2, 4, 8])
-    stg = _parse_list("RELAY_SWEEP_ITERATION_FUSED_STAGES", [1, 2, 3])
-    # Make ROWS_PER_CHK and ROWS_PER_VAR tunable (like regular C2V/V2C kernels)
-    # Default includes 1 for grid-stride, but also allows 2,4,8 for better cache locality on huge matrices
-    r_chk = _parse_list("RELAY_SWEEP_ITERATION_FUSED_ROWS_CHK", [1, 2, 4, 8])
-    r_var = _parse_list("RELAY_SWEEP_ITERATION_FUSED_ROWS_VAR", [1, 2, 4, 8])
-    space = {
-        "BLOCK_SIZE": bs,
-        "ROWS_PER_CHK": r_chk,
-        "ROWS_PER_VAR": r_var,
-        "num_warps": wp,
-        "num_stages": stg,
-    }
-    return _make_configs(space)

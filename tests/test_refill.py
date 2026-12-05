@@ -72,7 +72,6 @@ def _decoder(**overrides: Any) -> Any:
         "set_max_iter": 20,
         "stop_nconv": 5,
         "algo": "relay",
-        "perf": "throughput",
         "seed": 3,
         "refill": True,
         **BEST,
@@ -86,8 +85,6 @@ def _decoder(**overrides: Any) -> Any:
 CONSTRUCTOR_REJECTS = [
     ("fast_max_unconverged_pct", {"fast_max_unconverged_pct": 0.5}),
     ("gamma_draw", {"gamma_draw": "per_row"}),
-    ("perf", {"perf": "default", "msg_layout": "lane", "c2v_msg": "full", "tail_max_active": 0,
-              "v2c_kernel": "btile"}),
     ("algo", {"algo": "plain"}),
     ("device", {"device": [0, 0]}),
     ("normalized_min_sum_alpha", {"normalized_min_sum_alpha": 0.0}),
@@ -164,9 +161,8 @@ def test_refill_accepts_supported(overrides: dict[str, Any]) -> None:
 
 def test_refill_off_defaults() -> None:
     """With refill=False the new options are stored and nothing is validated."""
-    dec = _decoder(refill=False, refill_slots=0, refill_interval=0, perf="default",
-                   msg_layout="lane", c2v_msg="full", tail_max_active=0,
-                   v2c_kernel="btile")  # fmt: skip
+    dec = _decoder(refill=False, refill_slots=0, refill_interval=0, msg_layout="lane",
+                   c2v_msg="full", tail_max_active=0, v2c_kernel="btile")  # fmt: skip
     assert dec.refill is False
 
 

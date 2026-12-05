@@ -173,7 +173,7 @@ def _decode(v2c_kernel: str, B: int) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=10, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel=v2c_kernel,
+        algo="relay", seed=3, v2c_kernel=v2c_kernel,
     )  # fmt: skip
     out = dec.decode(_syndromes(H, p, B, seed=B))
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}
@@ -191,7 +191,7 @@ def test_vtile_rejects_unknown_variant() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="v2c_kernel"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", v2c_kernel="x")
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", v2c_kernel="x")
 
 
 def test_vtile_tune_cache_key_distinct(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:

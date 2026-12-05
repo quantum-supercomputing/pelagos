@@ -73,7 +73,7 @@ def _decode(tail: int, v2c_kernel: str, B: int = 128) -> dict:
     syn = torch.from_numpy(((H @ e.T) % 2).T.astype(np.uint8)).cuda()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel=v2c_kernel, tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel=v2c_kernel, tail_max_active=tail,
     )  # fmt: skip
     out = dec.decode(syn)
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}
@@ -92,7 +92,7 @@ def test_tail_rejects_negative() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="tail_max_active"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", tail_max_active=-1)
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", tail_max_active=-1)
 
 
 def _decoder(tail: int):
@@ -101,7 +101,7 @@ def _decoder(tail: int):
     H, p = _code()
     return RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=10, num_sets=4, set_max_iter=10, stop_nconv=2,
-        algo="relay", perf="throughput", seed=3, v2c_kernel="vtile", tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel="vtile", tail_max_active=tail,
     ), H, p  # fmt: skip
 
 

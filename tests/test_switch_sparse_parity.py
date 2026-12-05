@@ -48,7 +48,7 @@ def _relay(parity: str, B: int, **kw) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=30, num_sets=12, set_max_iter=30, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel="vtile", parity=parity,
+        algo="relay", seed=3, v2c_kernel="vtile", parity=parity,
         **kw,
     )  # fmt: skip
     return _tensors(dec.decode(_syndromes(H, p, B, seed=B)))
@@ -80,9 +80,9 @@ def test_parity_validation() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="parity"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", parity="x")
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", parity="x")
     with pytest.raises(ValueError, match="parity"):
         RelayBPDecoder(
-            H_csr=H, error_priors=p, algo="relay", perf="throughput", parity="sparse",
+            H_csr=H, error_priors=p, algo="relay", parity="sparse",
             v2c_kernel="btile",
         )  # fmt: skip

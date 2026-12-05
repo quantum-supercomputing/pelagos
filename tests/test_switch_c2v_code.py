@@ -50,7 +50,7 @@ def _relay(msg: str, B: int, layout: str = "slot", dtype: str = "float32", **kw)
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel="vtile", msg_layout=layout,
+        algo="relay", seed=3, v2c_kernel="vtile", msg_layout=layout,
         c2v_msg=msg, data_type=dtype, **kw,
     )  # fmt: skip
     return _tensors(dec.decode(_syndromes(H, p, B, seed=B)))
@@ -94,9 +94,9 @@ def test_c2v_msg_validation() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="c2v_msg"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", c2v_msg="x")
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", c2v_msg="x")
     with pytest.raises(ValueError, match="c2v_msg"):
         RelayBPDecoder(
-            H_csr=H, error_priors=p, algo="relay", perf="throughput", c2v_msg="code",
+            H_csr=H, error_priors=p, algo="relay", c2v_msg="code",
             v2c_kernel="btile",
         )  # fmt: skip

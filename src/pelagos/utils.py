@@ -549,7 +549,6 @@ def warmup_build_and_decode(
     dem: Any,
     backend: str,
     algo: str,
-    perf: str,
     dtype: str,
     pre_iter: int,
     num_sets: int,
@@ -597,7 +596,6 @@ def warmup_build_and_decode(
         }
         backend_config = {
             "dtype": dtype,
-            "perf": perf,
             "device": device,
             "algo": ("plain" if _plain else "relay"),
         }
@@ -661,7 +659,7 @@ def warmup_build_and_decode(
 
     total_start = time.perf_counter()
     print(
-        f"[warmup] starting (repeats={int(repeats)}, batch={int(batch)}, backend={backend}, algo={algo}, perf={perf}, dtype={dtype})"
+        f"[warmup] starting (repeats={int(repeats)}, batch={int(batch)}, backend={backend}, algo={algo}, dtype={dtype})"
     )
     for i in range(int(repeats)):
         rep_start = time.perf_counter()

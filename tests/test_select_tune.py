@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _decoder(perf: str):  # noqa: ANN202
+def _decoder():  # noqa: ANN202
     from pelagos.decoder import RelayBPDecoder
 
     rng = np.random.default_rng(7)
@@ -35,12 +35,11 @@ def _decoder(perf: str):  # noqa: ANN202
         H[rng.choice(60, 6, replace=False), v] = 1
     return csr_matrix(H), RelayBPDecoder(
         H_csr=csr_matrix(H), error_priors=np.full(180, 0.04), pre_iter=5, num_sets=2,
-        set_max_iter=5, stop_nconv=2, algo="relay", perf=perf, seed=3,
+        set_max_iter=5, stop_nconv=2, algo="relay", seed=3,
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("perf", ["throughput", "default"])
-def test_select_tuned_on_converged_lanes(monkeypatch: pytest.MonkeyPatch, perf: str) -> None:
+def test_select_tuned_on_converged_lanes(monkeypatch: pytest.MonkeyPatch) -> None:
     """The select benchmark sees check_ok = 1 on rows b % 64 == 0 and 0 elsewhere, under a
     cache key marked "bench": "conv64"; the live check_ok is not that tensor."""
     import pelagos.autotune as ac
@@ -58,7 +57,7 @@ def test_select_tuned_on_converged_lanes(monkeypatch: pytest.MonkeyPatch, perf: 
         ac, "set_saved", lambda name, key, meta: keys.append(key) if "select" in name else None
     )
     monkeypatch.setattr(ac, "bench_and_select", bench)
-    H, dec = _decoder(perf)
+    H, dec = _decoder()
     B = 130
     e = (np.random.default_rng(1).random((B, H.shape[1])) < 0.04).astype(np.uint8)
     dec.decode(torch.from_numpy(((H @ e.T) % 2).T.astype(np.uint8)).cuda())

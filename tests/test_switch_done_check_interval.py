@@ -48,7 +48,7 @@ def _relay(n: int, B: int) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, done_check_interval=n,
+        algo="relay", seed=3, done_check_interval=n,
     )  # fmt: skip
     return _tensors(dec.decode(_syndromes(H, p, B, seed=B)))
 
@@ -67,7 +67,7 @@ def test_done_check_interval_rejects_zero() -> None:
     H, p = _code()
     with pytest.raises(ValueError, match="done_check_interval"):
         RelayBPDecoder(
-            H_csr=H, error_priors=p, algo="relay", perf="throughput", done_check_interval=0
+            H_csr=H, error_priors=p, algo="relay", done_check_interval=0
         )
 
 
@@ -77,13 +77,12 @@ def test_done_check_interval_default_is_64() -> None:
     from pelagos.decoder import RelayBPDecoder
 
     H, p = _code()
-    dec = RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput")
+    dec = RelayBPDecoder(H_csr=H, error_priors=p, algo="relay")
     assert dec._done_check_interval == 64
     ad = RelayDecoder(
         H,
         msl_config={"error_priors": p, "gamma0": 0.1},
         relay_config={"pre_iter": 5, "num_sets": 2, "set_max_iter": 5, "stop_nconv": 1},
         data_type="float32",
-        backend_config={"perf": "throughput"},
     )
     assert ad._dec._done_check_interval == 64

@@ -41,7 +41,7 @@ def case_data(case):
     config = dict(H_csr=h, error_priors=priors, pre_iter=80, num_sets=50,
                   set_max_iter=60, gamma0=.125,
                   gamma_dist_interval=(-.161, .815) if case == "gross288" else (-.24, .66),
-                  stop_nconv=1, algo="relay", perf="throughput", seed=0)
+                  stop_nconv=1, algo="relay", seed=0)
     return syndromes, config
 
 

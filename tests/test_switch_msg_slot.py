@@ -48,7 +48,7 @@ def _relay(layout: str, B: int, v2c: str = "btile", tail: int = 0, prior: bool =
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, v2c_kernel=v2c, tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel=v2c, tail_max_active=tail,
         msg_layout=layout,
     )  # fmt: skip
     syn = _syndromes(H, p, B, seed=B)
@@ -85,9 +85,9 @@ def test_msg_layout_validation() -> None:
 
     H, p = _code()
     with pytest.raises(ValueError, match="msg_layout"):
-        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", perf="throughput", msg_layout="x")
+        RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", msg_layout="x")
     with pytest.raises(ValueError, match="msg_layout"):
         RelayBPDecoder(
-            H_csr=H, error_priors=p, algo="relay", perf="throughput", msg_layout="slot",
+            H_csr=H, error_priors=p, algo="relay", msg_layout="slot",
             scheduling="layered", layered_k_iters=2,
         )  # fmt: skip

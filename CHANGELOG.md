@@ -22,7 +22,7 @@ All notable changes to Pelagos are documented in this file. The format is based 
   a paired statistical comparison (McNemar on failures and convergence, iteration shift)
   for changes that are not bit-identical. No decoder changes. See
   [docs/benchmarking.md](docs/benchmarking.md).
-- Opt-in throughput switches for `RelayBPDecoder` in throughput mode, also accepted in
+- Opt-in throughput switches for `RelayBPDecoder`, also accepted in
   `RelayDecoder`'s `backend_config`: `v2c_kernel="vtile"` (variable-tiled v2c kernel),
   `tail_max_active` (separately tuned kernel configs for the last few active lanes),
   `done_check_interval` (read the all-done flag every N iterations), `msg_layout="slot"`
@@ -40,7 +40,7 @@ All notable changes to Pelagos are documented in this file. The format is based 
   `backend_config`): `refill_slots` lane slots decode all shots of one `decode` call, and a
   slot whose shot finishes loads the next queued shot at the next boundary step (every
   `refill_interval` iterations). Per-shot outputs are bitwise equal to the decoder without
-  refill at a batch size of `refill_slots`. Single GPU, throughput mode; unsupported options
+  refill at a batch size of `refill_slots`. Single GPU; unsupported options
   raise `ValueError`. `python -m pelagos.bench.throughput` gains `--shots-per-call` to compare
   refill against chunked decoding of the same shots. See
   [docs/benchmarking.md](docs/benchmarking.md#continuous-batching-refill).
@@ -52,6 +52,7 @@ All notable changes to Pelagos are documented in this file. The format is based 
   instead of one `np.dot` per shot on the host. Decodings and all other fields are unchanged;
   `decoding_quality` can differ from the per-shot sum in the last float64 bits.
 - Faster throughput-mode defaults, with corrections, convergence and iteration counts
+- Faster defaults, with corrections, convergence and iteration counts
   unchanged: `done_check_interval` defaults to 64 (the host reads the all-done flag once per
   64 iterations instead of every iteration), the v2c kernels no longer store the mixed
   priors (`lambda_`), which nothing reads, and `check_and_select_kernel` is autotuned on an
@@ -59,6 +60,16 @@ All notable changes to Pelagos are documented in this file. The format is based 
   longer varies between tune caches. The chosen select config sets the summation order of
   `weights`, which can differ from before in the last float32 bits. Autotune cache entries
   for the select kernel carry a new key, so it is retuned once.
+
+### Removed
+
+- The `perf` argument of `RelayBPDecoder` (and the `"perf"` key of `RelayDecoder`'s
+  `backend_config`, and `--perf` of `pelagos_benchmark.py`), with the row-wise
+  `perf="default"` path and its kernels. The decoder always runs the batched throughput
+  kernels, which are faster from a few shots per call upwards (on an H100, 1.9x at 16 shots and
+  11x at 1000 shots on the bundled [[72,12,6]] circuit). Passing `perf` raises `TypeError`
+  (`RelayBPDecoder`) or `ValueError` (`backend_config`). `pelagos_benchmark.py` previously
+  defaulted to `--perf default`.
 
 ### Fixed
 

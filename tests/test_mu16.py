@@ -38,7 +38,7 @@ def _decoder(**kw):
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=30, num_sets=12, set_max_iter=30, stop_nconv=5,
-        algo="relay", perf="throughput", seed=3, **{**BEST, **kw},
+        algo="relay", seed=3, **{**BEST, **kw},
     )  # fmt: skip
     return dec, H, p
 
