@@ -31,6 +31,11 @@ All notable changes to Pelagos are documented in this file. The format is based 
   `parity="sparse"` (incremental parity) and `overlap_select` (parity, select and freeze on a
   second CUDA stream). All are off by default, and each leaves every output bitwise equal
   to the default path.
+- Opt-in `mu_dtype="float16"` for `RelayBPDecoder` (and `backend_config`), with
+  `c2v_msg="code"` and `data_type="float32"`: variable-to-check messages are stored in fp16,
+  saturated to +-60000, and converted to fp32 when loaded; all arithmetic stays fp32. Outputs
+  are not bitwise equal to fp32 storage, because of the rounding and saturation of those
+  messages.
 
 ### Changed
 
