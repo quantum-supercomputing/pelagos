@@ -36,20 +36,6 @@ except Exception:
 
 from .decoder import RelayBPDecoder as TritonDecoder
 
-# backend_config keys of removed decoder options; passing one raises ValueError.
-_REMOVED_BACKEND_KEYS = frozenset(
-    {
-        "perf",
-        "scheduling",
-        "layered_k_iters",
-        "layered_block_policy",
-        "layered_num_blocks",
-        "layered_target_edges_per_block",
-        "layered_block_seed",
-    }
-)
-
-
 # Upper bound on the float64 copy of a row block made by _decoding_weights.
 _WEIGHTS_BLOCK_BYTES = 256 * 1024**2
 
@@ -164,13 +150,6 @@ class RelayDecoder:
         msl_config = dict(msl_config)
         relay_config = dict(relay_config)
         backend_config = dict(backend_config or {})
-        removed = sorted(set(backend_config) & _REMOVED_BACKEND_KEYS)
-        if removed:
-            raise ValueError(
-                f"backend_config keys {removed} were removed: the decoder always runs the "
-                "throughput kernels with flood-fill scheduling"
-            )
-
         # Min-sum / memory configuration
         error_priors = msl_config.get("error_priors")
         if error_priors is None:

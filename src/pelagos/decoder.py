@@ -1385,7 +1385,7 @@ class RelayBPDecoder:
         (``pelagos.kernels_refill``).
 
         Args:
-            tensors: Device tensors dictionary (throughput mode, ``first_iter``,
+            tensors: Device tensors dictionary (``first_iter``,
                 ``iter_counter`` and ``active`` allocated).
             lanes: [n] int64 lane indices.
             syndromes_rows: [n, C] uint8 syndromes of the lanes.
@@ -1529,7 +1529,7 @@ class RelayBPDecoder:
         pos_offset: int = 0,
         list_len: Optional[int] = None,
     ) -> None:
-        """Launch initialization kernel for throughput mode: nu=zero, mu=priors (Rust-compatible).
+        """Launch the initialization kernel: nu=zero, mu=priors (Rust-compatible).
 
         This matches Rust's initialization:
         - initialize_check_to_variable() -> nu = zero
@@ -2582,9 +2582,8 @@ class RelayBPDecoder:
         self._resolve_configs(B, tensors, graph, gpu_idx)
 
         # Pre-iterations loop
-        # Use C2V grid-stride kernel for default mode (batch-organized pattern, much faster)
         pre_iter_count = self.pre_iter if pre_iter_override is None else int(pre_iter_override)
-        # Throughput mode: per-iteration loop
+        # Per-iteration loop
         c2v_ahead = False
         for t in range(pre_iter_count):
             tensors["in_leg"].fill_(1)
@@ -2761,7 +2760,7 @@ class RelayBPDecoder:
             tensors["valid_solutions"].fill_(0)
 
             # Relay leg iterations loop
-            # Throughput mode: per-iteration loop (configs cached automatically on first call)
+            # Per-iteration loop (configs cached automatically on first call)
             c2v_ahead = False
             for t in range(self.set_max_iter):
                 skip_sync = (

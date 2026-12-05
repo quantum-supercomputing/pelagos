@@ -75,16 +75,13 @@ All notable changes to Pelagos are documented in this file. The format is based 
   `backend_config`, and `--perf` of `pelagos_benchmark.py`), with the row-wise
   `perf="default"` path and its kernels. The decoder always runs the batched throughput
   kernels, which are faster from a few shots per call upwards (on an H100, 1.9x at 16 shots and
-  11x at 1000 shots on the bundled [[72,12,6]] circuit). Passing `perf` raises `TypeError`
-  (`RelayBPDecoder`) or `ValueError` (`backend_config`). `pelagos_benchmark.py` previously
+  11x at 1000 shots on the bundled [[72,12,6]] circuit). `pelagos_benchmark.py` previously
   defaulted to `--perf default`.
 - Layered scheduling: the `scheduling` argument and `layered_k_iters`,
   `layered_block_policy`, `layered_num_blocks`, `layered_target_edges_per_block` and
   `layered_block_seed` of `RelayBPDecoder` and `RelayDecoder`'s `backend_config`, the
   `--scheduling` and `--layered-*` flags of `pelagos_benchmark.py`, and the block-layered and
   delta-trick kernel paths. Every iteration is flood-fill (all checks, then all variables).
-  Passing one of these options raises `TypeError` (`RelayBPDecoder`) or `ValueError`
-  (`backend_config`).
 
 ### Fixed
 

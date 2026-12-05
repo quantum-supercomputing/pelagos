@@ -55,7 +55,7 @@ def parity_from_hard_compact_kernel(
     BLOCK_SIZE: tl.constexpr,
     ROWS_PER_CHK: tl.constexpr,  # Number of check rows to process per program
 ):
-    """Parity check kernel for active lanes only (throughput mode optimization).
+    """Parity check kernel for active lanes only.
 
     This kernel validates check constraints for only the active decoding lanes,
     reducing computation when many lanes have already converged.
