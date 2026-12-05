@@ -629,7 +629,14 @@ def build_c2v_btile_configs() -> list[triton.Config]:
     stg = _parse_list("RELAY_SWEEP_C2V_BT_STAGES", _parse_list("RELAY_SWEEP_BT_STAGES", [1, 2]))
     bt = _parse_list("RELAY_SWEEP_C2V_BTILE", _parse_list("RELAY_SWEEP_BTILE", [16, 32, 64]))
     space = {"BLOCK_SIZE": bs, "BTILE": bt, "num_warps": wp, "num_stages": stg}
-    return _make_configs(space)
+    configs = _make_configs(space)
+    # Drop configs with more threads than [BLOCK_SIZE, BTILE] tile elements. With such
+    # replicated layouts, c2v_msg="code" gave outputs that differ from c2v_msg="full" on
+    # H100 (Triton 3.7.1) when min-sum scaling is on.
+    full = [
+        c for c in configs if c.kwargs["BLOCK_SIZE"] * c.kwargs["BTILE"] >= 32 * c.num_warps
+    ]
+    return full or configs
 
 
 V2C_BTILE_BLOCK_SIZE = 1
