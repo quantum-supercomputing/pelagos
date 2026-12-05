@@ -99,6 +99,8 @@ class BenchResult:
         git_free_code_hash: sha256 of the pelagos package sources (top-level modules).
         budget_hit: True when max_seconds stopped the run early.
         oom: True when the GPU ran out of memory while building or warming up.
+        shots_per_call: Shots decoded per timed call (B when not set).
+        refill_stats: One ``last_refill_stats`` dict per timed call; empty without refill.
     """
 
     workload: str
@@ -124,6 +126,8 @@ class BenchResult:
     git_free_code_hash: str
     budget_hit: bool
     oom: bool
+    shots_per_call: int = 0
+    refill_stats: list[dict[str, float]] = field(default_factory=list)
 
 
 def _tune_cache_info() -> tuple[str, str]:
@@ -258,6 +262,10 @@ def build_decoder(w: Workload, spec: DecoderSpec) -> DecodeFn:
             "weights": out["weights"].detach().cpu().numpy().astype(np.float32),
         }
 
+    def refill_stats() -> dict[str, float]:
+        return dict(getattr(dec, "last_refill_stats", {}) or {})
+
+    decode_gpu.refill_stats = refill_stats  # type: ignore[attr-defined]
     return decode_gpu
 
 
@@ -269,12 +277,17 @@ def run_benchmark(
     seed: int,
     outputs_path: Path | None = None,
     max_seconds: float | None = None,
+    shots_per_call: int | None = None,
 ) -> BenchResult:
     """Decode n_batches timed batches of B shots after one warm-up batch.
 
     Each timed batch covers the host-to-device copy, the decode and the synchronisation.
     A shot is converged when it found at least one solution (found_count > 0). Shots are
     drawn one batch at a time.
+    With shots_per_call set, a call covers shots_per_call // B consecutive batches and n_batches
+    counts calls. The warm-up is one call of the same shape. Without refill a call decodes its
+    batches one B-chunk after another; with refill it passes all its shots to one decode.
+    Per-shot outputs are written in shot order.
     When the timed wall clock passes max_seconds the run stops after the current batch. An
     out-of-memory error while building or warming up returns a result with oom=True.
 
@@ -288,10 +301,18 @@ def run_benchmark(
             "iterations" (int32), "weights" (float32) and "ehash" (uint64) are written there
             with np.savez_compressed.
         max_seconds: Wall-clock budget for the timed batches, or None.
+        shots_per_call: Shots per timed call, a multiple of B, or None for one batch per call.
 
     Returns:
         The benchmark result.
+
+    Raises:
+        ValueError: If shots_per_call is not a positive multiple of B.
     """
+    if shots_per_call is not None and (shots_per_call < B or shots_per_call % B):
+        raise ValueError(f"shots_per_call={shots_per_call} must be a positive multiple of B={B}")
+    per_call = 1 if shots_per_call is None else shots_per_call // B
+    chunked = spec.mode == "rust" or not spec.relay_kwargs.get("refill", False)
     is_gpu = spec.mode != "rust"
     if is_gpu:
         gpu_name, util, mem, foreign = _gpu_state()
@@ -299,8 +320,18 @@ def run_benchmark(
     else:
         gpu_name, util, mem, busy = f"cpu:{os.cpu_count()}", -1, -1, False
 
-    batches = shot_batches(w, B, n_batches + 1, seed=seed)
+    batches = shot_batches(w, B, (n_batches + 1) * per_call, seed=seed)
     cache, sha = _tune_cache_info()
+
+    def next_call() -> tuple[list[np.ndarray], np.ndarray]:
+        group = [next(batches) for _ in range(per_call)]
+        return [g[0] for g in group], np.concatenate([g[1] for g in group])
+
+    def decode_call(decode: DecodeFn, chunks: list[np.ndarray]) -> dict[str, np.ndarray]:
+        if not chunked:
+            return decode(chunks[0] if len(chunks) == 1 else np.concatenate(chunks))
+        outs = [decode(c) for c in chunks]
+        return {k: np.concatenate([o[k] for o in outs]) for k in outs[0]}
 
     def result(**kw: Any) -> BenchResult:
         end_busy = _gpu_state()[3] != 0 if is_gpu else False
@@ -317,6 +348,7 @@ def run_benchmark(
             "gpu_mem_used_mb_at_start": mem,
             "gpu_busy": busy or end_busy,
             "git_free_code_hash": _code_hash(),
+            "shots_per_call": per_call * B,
         }
         base.update(kw)
         return BenchResult(**base)
@@ -324,7 +356,7 @@ def run_benchmark(
     try:
         decode = build_decoder(w, spec)
         t0 = time.perf_counter()
-        decode(next(batches)[0])
+        decode_call(decode, next_call()[0])
         warmup_s = time.perf_counter() - t0
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
@@ -343,15 +375,20 @@ def run_benchmark(
         )
 
     fails, convs, founds, iters, weights, hashes = [], [], [], [], [], []
+    stats: list[dict[str, float]] = []
     wall = 0.0
     done = 0
     budget_hit = False
     for i in range(1, n_batches + 1):
-        s, obs_flips = next(batches)
+        chunks, obs_flips = next_call()
+        if not chunked:
+            chunks = [np.concatenate(chunks)]
         t0 = time.perf_counter()
-        out = decode(s)
+        out = decode_call(decode, chunks)
         wall += time.perf_counter() - t0
         done += 1
+        if not chunked:
+            stats.append(decode.refill_stats())  # type: ignore[attr-defined]
         conv = out["found_count"] > 0
         fails.append(logical_failures(w, out["errors"], obs_flips, conv))
         convs.append(conv)
@@ -378,7 +415,7 @@ def run_benchmark(
             weights=np.concatenate(weights).astype(np.float32),
             ehash=np.concatenate(hashes),
         )
-    n_shots = done * B
+    n_shots = done * per_call * B
     return result(
         n_batches=done,
         n_shots=n_shots,
@@ -391,6 +428,7 @@ def run_benchmark(
         conv_rate=float(conv.mean()),
         budget_hit=budget_hit,
         oom=False,
+        refill_stats=stats,
     )
 
 
@@ -409,6 +447,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--outputs", type=Path, default=None)
+    p.add_argument("--shots-per-call", type=int, default=None, help="multiple of --B")
     p.add_argument("--max-seconds", type=float, default=None)
     p.add_argument("--relay-kwargs", default="{}", help="JSON merged into RELAY_DEFAULTS")
     a = p.parse_args(argv)
@@ -421,6 +460,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=a.seed,
         outputs_path=a.outputs,
         max_seconds=a.max_seconds,
+        shots_per_call=a.shots_per_call,
     )
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with a.out.open("a") as f:
