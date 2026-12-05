@@ -66,8 +66,7 @@ solutions or after the last leg, writes their outputs at their shot's row, loads
 queued shots into the freed slots and starts the next leg of the other ended slots.
 
 ```python
-dec = RelayBPDecoder(H, priors, refill=True, refill_slots=1000, refill_interval=8,
-                     v2c_kernel="vtile", tail_max_active=64, msg_layout="slot", c2v_msg="code")
+dec = RelayBPDecoder(H, priors, refill=True, refill_slots=1000, refill_interval=8)
 out = dec.decode(syndromes)          # all N shots in one call, N >> refill_slots
 print(dec.last_refill_stats)         # boundary_steps, mean_free_slots, idle_slot_iterations
 ```

@@ -48,7 +48,7 @@ def _relay(layout: str, B: int, v2c: str = "btile", tail: int = 0, prior: bool =
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", seed=3, v2c_kernel=v2c, tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel=v2c, c2v_msg="full", tail_max_active=tail,
         msg_layout=layout,
     )  # fmt: skip
     syn = _syndromes(H, p, B, seed=B)

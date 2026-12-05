@@ -84,5 +84,5 @@ def test_parity_validation() -> None:
     with pytest.raises(ValueError, match="parity"):
         RelayBPDecoder(
             H_csr=H, error_priors=p, algo="relay", parity="sparse",
-            v2c_kernel="btile",
+            v2c_kernel="btile", c2v_msg="full",
         )  # fmt: skip

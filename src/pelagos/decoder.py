@@ -162,11 +162,11 @@ class RelayBPDecoder:
             float
         ] = None,  # Optional early exit threshold: stop when unconverged percentage <= this value (0.0-1.0)
         unconverged_correction: str = "first_leg",
-        v2c_kernel: str = "btile",
-        tail_max_active: int = 0,
+        v2c_kernel: str = "vtile",
+        tail_max_active: int = 64,
         done_check_interval: int = 64,
-        msg_layout: str = "lane",
-        c2v_msg: str = "full",
+        msg_layout: str = "slot",
+        c2v_msg: str = "code",
         recompact_frac: float = 0.0,
         parity: str = "gather",
         mu_dtype: str = "same",
@@ -219,32 +219,33 @@ class RelayBPDecoder:
                 "last_leg" returns the hard decision at the end of the last leg that ran,
                 including a leg after which fast_max_unconverged_pct stops the decode.
 
-            v2c_kernel: Variable-to-check kernel.
-                "btile" (default) runs one variable per program; "vtile" runs VBLOCK variables
-                per program. Both give bitwise equal results.
+            v2c_kernel: Variable-to-check kernel. "vtile" (default) runs VBLOCK variables per
+                program; "btile" runs one variable per program. Both give bitwise equal
+                results.
             tail_max_active: When > 0, the c2v kernel and the "vtile" v2c
                 kernel are tuned a second time for this many active lanes, and those configs are
-                used for launches with at most this many active lanes. Results are bitwise
-                equal to tail_max_active=0.
+                used for launches with at most this many active lanes (default 64). Results
+                are bitwise equal to tail_max_active=0.
             done_check_interval: The host reads the all-lanes-done flag
                 after every done_check_interval-th iteration of a leg and after its last
                 iteration (default 64). Iterations after all lanes are done leave every lane
                 unchanged, so results are bitwise equal for every value >= 1.
-            msg_layout: Column of a lane's messages in the [E, *] message buffers.
-                "lane" (default) uses the lane index with row stride B.
-                "slot" uses the lane's position in the leg's active list with row stride
-                min(B, B_active rounded up to 16). Both give bitwise equal results.
-            c2v_msg: Storage of check-to-variable messages (with v2c_kernel="vtile"). "full" (default) stores each message. "code" stores one
-                byte per edge (sign and min1/min2 choice) plus the two outgoing magnitudes and
-                the parity bit per check; the v2c kernel rebuilds each message from them.
-                Both give bitwise equal results.
+            msg_layout: Column of a lane's messages in the [E, *] message buffers. "slot"
+                (default) uses the lane's position in the leg's active list with row stride
+                min(B, B_active rounded up to 16); "lane" uses the lane index with row stride
+                B. Both give bitwise equal results.
+            c2v_msg: Storage of check-to-variable messages. "code" (default, requires
+                v2c_kernel="vtile") stores one byte per edge (sign and min1/min2 choice) plus
+                the two outgoing magnitudes and the parity bit per check; the v2c kernel
+                rebuilds each message from them. "full" stores each message. Both give
+                bitwise equal results.
             recompact_frac: When > 0, at each host read of the all-done flag
                 (see done_check_interval) the active-lane list of the current leg is rebuilt if
                 at most recompact_frac of its lanes are still active; with msg_layout="slot" the
                 variable-to-check messages move to the new slots. Results are bitwise equal
                 for every value in [0, 1).
-            parity: How the per-iteration parity check is computed (with v2c_kernel="vtile"). "gather" (default) sums each check's hard
-                decisions. "sparse" clears a [B, C] parity buffer in c2v and flips it in v2c
+            parity: How the per-iteration parity check is computed (with v2c_kernel="vtile").
+                "gather" (default) sums each check's hard decisions. "sparse" clears a [B, C] parity buffer in c2v and flips it in v2c
                 for every variable with hard decision 1. Both give bitwise equal results.
             mu_dtype: Storage of variable-to-check messages. "same" (default) uses data_type.
                 "float16" (with c2v_msg="code" and data_type="float32") stores them in fp16,
@@ -278,7 +279,10 @@ class RelayBPDecoder:
         if c2v_msg not in ("full", "code"):
             raise ValueError(f"c2v_msg must be 'full' or 'code' (got {c2v_msg!r})")
         if c2v_msg == "code" and v2c_kernel != "vtile":
-            raise ValueError("c2v_msg='code' requires v2c_kernel='vtile'")
+            raise ValueError(
+                "c2v_msg='code' (the default) requires v2c_kernel='vtile'; "
+                "set c2v_msg='full' to use v2c_kernel='btile'"
+            )
         self._c2v_code = c2v_msg == "code"
         if not 0.0 <= float(recompact_frac) < 1.0:
             raise ValueError(f"recompact_frac must be in [0, 1) (got {recompact_frac})")

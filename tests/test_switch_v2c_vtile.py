@@ -172,7 +172,7 @@ def _decode(v2c_kernel: str, B: int) -> dict:
     H, p = _code()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=10, set_max_iter=20, stop_nconv=5,
-        algo="relay", seed=3, v2c_kernel=v2c_kernel,
+        algo="relay", seed=3, v2c_kernel=v2c_kernel, c2v_msg="full",
     )  # fmt: skip
     out = dec.decode(_syndromes(H, p, B, seed=B))
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}

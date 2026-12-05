@@ -71,7 +71,7 @@ def _decode(tail: int, v2c_kernel: str, B: int = 128) -> dict:
     syn = torch.from_numpy(((H @ e.T) % 2).T.astype(np.uint8)).cuda()
     dec = RelayBPDecoder(
         H_csr=H, error_priors=p, pre_iter=20, num_sets=12, set_max_iter=20, stop_nconv=5,
-        algo="relay", seed=3, v2c_kernel=v2c_kernel, tail_max_active=tail,
+        algo="relay", seed=3, v2c_kernel=v2c_kernel, c2v_msg="full", tail_max_active=tail,
     )  # fmt: skip
     out = dec.decode(syn)
     return {k: v for k, v in out.items() if isinstance(v, torch.Tensor)}

@@ -22,15 +22,15 @@ All notable changes to Pelagos are documented in this file. The format is based 
   a paired statistical comparison (McNemar on failures and convergence, iteration shift)
   for changes that are not bit-identical. No decoder changes. See
   [docs/benchmarking.md](docs/benchmarking.md).
-- Opt-in throughput switches for `RelayBPDecoder`, also accepted in
+- Throughput switches for `RelayBPDecoder`, also accepted in
   `RelayDecoder`'s `backend_config`: `v2c_kernel="vtile"` (variable-tiled v2c kernel),
   `tail_max_active` (separately tuned kernel configs for the last few active lanes),
   `done_check_interval` (read the all-done flag every N iterations), `msg_layout="slot"`
   (messages indexed by active-lane slot), `c2v_msg="code"` (compressed check-to-variable
   messages), `recompact_frac` (rebuild the active-lane list when few lanes remain),
   `parity="sparse"` (incremental parity) and `overlap_select` (parity, select and freeze on a
-  second CUDA stream). All are off by default, and each leaves every output bitwise equal
-  to the default path.
+  second CUDA stream). Each leaves every output bitwise equal to the generic path; see
+  Changed for which of them are now the defaults.
 - Opt-in `mu_dtype="float16"` for `RelayBPDecoder` (and `backend_config`), with
   `c2v_msg="code"` and `data_type="float32"`: variable-to-check messages are stored in fp16,
   saturated to +-60000, and converted to fp32 when loaded; all arithmetic stays fp32. Outputs
@@ -60,6 +60,14 @@ All notable changes to Pelagos are documented in this file. The format is based 
   longer varies between tune caches. The chosen select config sets the summation order of
   `weights`, which can differ from before in the last float32 bits. Autotune cache entries
   for the select kernel carry a new key, so it is retuned once.
+- `RelayBPDecoder` (and `RelayDecoder`'s `backend_config`) now default to the variable-tiled
+  v2c kernel, slot message layout, coded check-to-variable messages and tail kernel configs:
+  `v2c_kernel="vtile"`, `msg_layout="slot"`, `c2v_msg="code"` and `tail_max_active=64`. On an
+  H100 this is 1.8x to 3.0x the previous throughput on the bundled bivariate-bicycle
+  circuits, with the same outputs. `v2c_kernel="btile"`, `msg_layout="lane"`,
+  `c2v_msg="full"` and `tail_max_active=0` restore the previous kernels; `v2c_kernel="btile"`
+  needs `c2v_msg="full"`. The first decode on an empty autotune cache tunes more kernels: up
+  to about 30 s longer on an H100.
 
 ### Removed
 
