@@ -30,7 +30,7 @@ The default remains `execution="thread"`. For the low-level API, import
 * Inputs must be host (CPU) arrays or tensors; results are CPU tensors owned by the caller.
 * Workers start once and are reused across calls. Reuse one instance across batches, and
   close it when done, or use it as a context manager as above.
-* Concurrent calls on one instance, layered scheduling, and the advanced per-call `decode()`
+* Concurrent calls on one instance and the advanced per-call `decode()`
   arguments are not supported. They raise an error rather than being silently ignored.
 * The process backend requires a POSIX system (Linux).
 

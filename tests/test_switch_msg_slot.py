@@ -80,14 +80,9 @@ def test_relay_identical_lane_vs_slot_per_shot_prior() -> None:
 
 
 def test_msg_layout_validation() -> None:
-    """Unknown layouts, and slot layout with layered scheduling, raise ValueError."""
+    """Unknown layouts raise ValueError."""
     from pelagos.decoder import RelayBPDecoder
 
     H, p = _code()
     with pytest.raises(ValueError, match="msg_layout"):
         RelayBPDecoder(H_csr=H, error_priors=p, algo="relay", msg_layout="x")
-    with pytest.raises(ValueError, match="msg_layout"):
-        RelayBPDecoder(
-            H_csr=H, error_priors=p, algo="relay", msg_layout="slot",
-            scheduling="layered", layered_k_iters=2,
-        )  # fmt: skip

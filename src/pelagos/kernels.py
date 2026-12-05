@@ -686,12 +686,6 @@ def c2v_min_sum_btile_kernel(
     dtype_enum: tl.constexpr,  # 0=fp16, 1=fp32, 2=fp64 (compile-time constant)
     BLOCK_SIZE: tl.constexpr,
     BTILE: tl.constexpr,
-    chk_start: int,            # Start check index for block-layered (0 = all checks)
-    chk_end: int,              # End check index for block-layered (0 = all checks, means C)
-    edge_var,                  # [E] int32 - variable index per edge (only used when use_delta=True)
-    L,                         # [B,V] - per-lane marginals (only used when use_delta=True)
-    V: int,                    # number of variables
-    use_delta: tl.constexpr,  # if True, run delta-trick variant
     S=0,
     MSG_SLOT: tl.constexpr = False,
     nuc=0,
@@ -706,28 +700,11 @@ def c2v_min_sum_btile_kernel(
 # fmt: on
     """Check-to-variable min-sum over [E,B] layout, vectorized across BTILE batch lanes.
     Each program processes one check row i and updates all its edges' nuT[:, b:b+BTILE].
-
-    For block-layered scheduling:
-    - chk_start, chk_end: Process only checks in range [chk_start, chk_end)
-    - If chk_end == 0, processes all checks (flood-fill mode)
     """
     i = tl.program_id(axis=0)
     btile_id = tl.program_id(axis=1)
-
-    # Block-layered: adjust check index if range is specified
-    if chk_end > 0:
-        # Block-layered mode: i is relative to block, add chk_start offset
-        chk_idx = chk_start + i
-        if chk_idx >= chk_end:
-            return  # Out of block range
-    else:
-        # Flood-fill mode: i is absolute check index
-        chk_idx = i
-        if chk_idx >= C:
-            return
-
-    # Use chk_idx instead of i for all check operations
-    i = chk_idx
+    if i >= C:
+        return
     b0 = btile_id * BTILE
     pos = b0 + tl.arange(0, BTILE)
     mpos = pos < B_active
@@ -764,7 +741,7 @@ def c2v_min_sum_btile_kernel(
         min2 = tl.full((BTILE,), 1e30, dtype=tl.float32)
     cnt1 = tl.zeros((BTILE,), dtype=tl.int32)
 
-    if (not use_delta) and (row_end - row_start <= BLOCK_SIZE):
+    if row_end - row_start <= BLOCK_SIZE:
         # Whole row in one tile: load mu once and reuse it for the output pass.
         offs = row_start + tl.arange(0, BLOCK_SIZE)
         mrow = offs < row_end
@@ -800,17 +777,11 @@ def c2v_min_sum_btile_kernel(
             mrow = offs < row_end
             evec = tl.load(chk_edges + offs, mask=mrow, other=0)  # [BLOCK_SIZE]
             mask2d = (mrow[:, None]) & (mb[None, :])
-            if use_delta:
-                v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
-                L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
-                nu_old = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-                mu_tile = L_tile - nu_old
-            else:
-                mu_tile = tl.load(
-                    muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
-                )  # [BLOCK_SIZE, BTILE]
-                if MU16:
-                    mu_tile = mu_tile.to(tl.float32)
+            mu_tile = tl.load(
+                muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
+            )  # [BLOCK_SIZE, BTILE]
+            if MU16:
+                mu_tile = mu_tile.to(tl.float32)
             min1, min2, cnt1, neg_parity = _c2v_tile_stats(
                 mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
             )
@@ -832,15 +803,9 @@ def c2v_min_sum_btile_kernel(
             mrow = offs < row_end
             evec = tl.load(chk_edges + offs, mask=mrow, other=0)
             mask2d = (mrow[:, None]) & (mb[None, :])
-            if use_delta:
-                v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
-                L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
-                nu_old = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-                mu_tile = L_tile - nu_old
-            else:
-                mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-                if MU16:
-                    mu_tile = mu_tile.to(tl.float32)
+            mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+            if MU16:
+                mu_tile = mu_tile.to(tl.float32)
             if CODE:
                 code = _c2v_tile_code(mu_tile, mask2d, min1, cnt1)
                 tl.store(nuc + (evec[:, None]) * ms + mc[None, :], code, mask=mask2d)
@@ -850,11 +815,6 @@ def c2v_min_sum_btile_kernel(
                     use_alpha, use_beta, dtype_enum,
                 )  # fmt: skip
                 tl.store(nuT + (evec[:, None]) * ms + mc[None, :], nu_new, mask=mask2d)
-            # Delta-trick: update L in place for this block (conflict-free layers: no races)
-            if use_delta:
-                delta = nu_new - nu_old
-                new_L = L_tile + delta
-                tl.store(L + (bs[None, :] * V) + v_idx[:, None], new_L, mask=mask2d)
             tile += BLOCK_SIZE
 
 
@@ -884,9 +844,6 @@ def v2c_and_gamma_btile_kernel(
     BLOCK_SIZE: tl.constexpr,
     BTILE: tl.constexpr,
     WRITE_HARD: tl.constexpr,
-    block_vars,      # [num_block_vars] int32 - variable indices for block (can be None pointer for flood-fill)
-    block_var_ptr,   # [num_blocks+1] int32 - prefix sum for block_vars (can be None pointer for flood-fill)
-    block_idx: int,  # Block index for block-layered (-1 = flood-fill, use all vars)
     PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
     S=0,
     MSG_SLOT: tl.constexpr = False,
@@ -905,29 +862,11 @@ def v2c_and_gamma_btile_kernel(
     3. Compute sum_nu (incoming messages)
     4. Compute M_curr = λ_mixed + sum(nu)
     5. Write muT (outgoing messages)
-
-    For block-layered scheduling:
-    - block_vars, block_var_ptr, block_idx: Process only variables in the specified block
-    - If block_idx == -1, processes all variables (flood-fill mode)
     """
-    var_list_idx = tl.program_id(
-        axis=0
-    )  # Index into block_vars list (or variable index in flood-fill)
+    j = tl.program_id(axis=0)
     btile_id = tl.program_id(axis=1)
-
-    # Block-layered: get variable index from block_vars list
-    if block_idx >= 0:
-        # Block-layered mode: var_list_idx is index into block_vars for this block
-        var_start = tl.load(block_var_ptr + block_idx)
-        var_end = tl.load(block_var_ptr + block_idx + 1)
-        if var_list_idx >= (var_end - var_start):
-            return  # Out of block variable range
-        j = tl.load(block_vars + var_start + var_list_idx)
-    else:
-        # Flood-fill mode: var_list_idx is absolute variable index
-        j = var_list_idx
-        if j >= V:
-            return
+    if j >= V:
+        return
     b0 = btile_id * BTILE
     pos = b0 + tl.arange(0, BTILE)
     mpos = pos < B_active
@@ -1151,44 +1090,6 @@ def check_ok_from_par_kernel(
     p = tl.load(par + b * C + c, mask=m, other=0) & 1
     syn = tl.load(syndrome + b * C + c, mask=m, other=0).to(tl.int32) & 1
     tl.store(check_ok + b * C + c, (p == syn).to(tl.uint8), mask=m)
-
-
-# fmt: off
-@triton.jit
-def post_from_L_kernel(
-    L,
-    posterior_ratios,
-    hard_dec,       # [B,V], [B,V], [B,V]
-    active_idx,     # [B_active]
-    B,
-    B_active,
-    V,
-    dtype_enum: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-):
-# fmt: on
-    """Update posterior_ratios and hard_dec from L for active lanes only.
-
-    This is used by layered delta-trick mode where L already contains the
-    current per-variable marginals.
-    """
-    j = tl.program_id(axis=0)  # variable index
-    btile_id = tl.program_id(axis=1)
-    if j >= V:
-        return
-    b0 = btile_id * BLOCK_V
-    pos = b0 + tl.arange(0, BLOCK_V)
-    mpos = pos < B_active
-    bs = tl.load(active_idx + pos, mask=mpos, other=0)
-
-    # Load L and write posterior + hard_dec
-    if dtype_enum == 2:  # fp64
-        L_tile = tl.load(L + bs * V + j, mask=mpos, other=0.0).to(tl.float64)
-    else:
-        # For fp16/fp32 storage, do the compare in fp32
-        L_tile = tl.load(L + bs * V + j, mask=mpos, other=0.0).to(tl.float32)
-    tl.store(posterior_ratios + bs * V + j, L_tile, mask=mpos)
-    tl.store(hard_dec + bs * V + j, (L_tile <= 0.0).to(tl.uint8), mask=mpos)
 
 
 @triton.jit

@@ -89,7 +89,6 @@ def _run_btile(p: dict, btile: int = 16) -> dict:
         q["gamma"], q["post"], q["hard"], q["active_idx"], q["active"],
         q["B"], q["B_active"], q["V"], q["E"],
         dtype_enum=q["dtype_enum"], BLOCK_SIZE=1, BTILE=btile, WRITE_HARD=True,
-        block_vars=q["var_ptr"][:1], block_var_ptr=q["var_ptr"][:2], block_idx=-1,
         PRIOR_BATCHED=q["prior_batched"],
     )  # fmt: skip
     torch.cuda.synchronize()

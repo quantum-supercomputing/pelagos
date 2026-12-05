@@ -17,7 +17,13 @@ torch = pytest.importorskip("torch", reason="torch not installed (install the 'g
 pytest.importorskip("triton", reason="triton not installed (install the 'gpu' extra)")
 from scipy.sparse import csr_matrix  # noqa: E402
 
-REMOVED_KWARGS = [{"perf": "throughput"}, {"perf": "default"}]
+REMOVED_KWARGS = [
+    {"perf": "throughput"},
+    {"perf": "default"},
+    {"scheduling": "flood-fill"},
+    {"scheduling": "layered", "layered_k_iters": 2},
+    {"layered_block_policy": "color"},
+]
 
 
 def _code() -> tuple[csr_matrix, np.ndarray]:

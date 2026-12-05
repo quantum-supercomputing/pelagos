@@ -38,7 +38,6 @@ from .kernels import (
     v2c_and_gamma_btile_kernel,
     v2c_and_gamma_vtile_kernel,
     check_ok_from_par_kernel,
-    post_from_L_kernel,
     reduce_all_ge_kernel,
     freeze_finished_lanes_kernel,
     unfreeze_finished_lanes_kernel,
@@ -67,129 +66,6 @@ from .autotune import (
     build_c2v_tail_configs,
     build_check_select_configs,
 )
-
-
-def _build_check_conflict_adjacency(H_csr: csr_matrix) -> List[np.ndarray]:
-    """Build adjacency of the check–check conflict graph from CSR H.
-
-    Nodes are checks (rows). Two checks are adjacent if they share at least one variable.
-    """
-    # Work in CSC so we can iterate variable → incident checks efficiently
-    H_csc = H_csr.tocsc()
-    C = H_csr.shape[0]
-
-    adj_sets: List[set[int]] = [set() for _ in range(C)]
-
-    indptr = H_csc.indptr
-    indices = H_csc.indices  # row indices (checks) for each column
-
-    for v in range(H_csc.shape[1]):
-        a, b = indptr[v], indptr[v + 1]
-        checks = indices[a:b]
-        dv = checks.size
-        if dv <= 1:
-            continue
-        # Add clique among incident checks
-        for i in range(dv):
-            ci = int(checks[i])
-            for j in range(i + 1, dv):
-                cj = int(checks[j])
-                if ci == cj:
-                    continue
-                adj_sets[ci].add(cj)
-                adj_sets[cj].add(ci)
-
-    adj: List[np.ndarray] = []
-    for s in adj_sets:
-        if s:
-            arr = np.fromiter(s, dtype=np.int32)
-            adj.append(np.sort(arr))
-        else:
-            adj.append(np.empty(0, dtype=np.int32))
-    return adj
-
-
-def _dsatur_coloring(adj: List[np.ndarray]) -> Tuple[np.ndarray, int]:
-    """DSATUR heuristic coloring of the check–check conflict graph.
-
-    Returns:
-        color: np.int32 array of size C with color IDs [0..L-1]
-        L: number of colors (layers)
-    """
-    C = len(adj)
-    color = -np.ones(C, dtype=np.int32)
-
-    # degrees for tie-break
-    deg = np.array([len(a) for a in adj], dtype=np.int32)
-
-    # saturation sets: which colors are present among colored neighbors
-    sat: List[set[int]] = [set() for _ in range(C)]
-
-    uncolored: set[int] = set(range(C))
-
-    def pick_next() -> int:
-        # pick vertex with max saturation, tie-break by degree
-        best = None
-        best_key = None
-        for c in uncolored:
-            key = (len(sat[c]), deg[c])
-            if best is None or key > best_key:
-                best = c
-                best_key = key
-        return int(best)  # type: ignore[arg-type]
-
-    while uncolored:
-        c = pick_next()
-
-        # forbidden colors from colored neighbors
-        forbidden: set[int] = set()
-        for nb in adj[c]:
-            nb_i = int(nb)
-            if color[nb_i] >= 0:
-                forbidden.add(int(color[nb_i]))
-
-        # smallest available color
-        k = 0
-        while k in forbidden:
-            k += 1
-        color[c] = k
-
-        # update saturation of its uncolored neighbors
-        for nb in adj[c]:
-            nb_i = int(nb)
-            if color[nb_i] < 0:
-                sat[nb_i].add(k)
-
-        uncolored.remove(c)
-
-    L = int(color.max() + 1) if C > 0 else 0
-    return color, L
-
-
-def _color_layers_from_H(H_csr: csr_matrix) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute conflict-free layers (graph coloring) from H_csr.
-
-    Returns:
-        check_permutation: np.int32 array of length C giving new row order
-                           grouped by layer (layer 0, then layer 1, ...)
-        layer_sizes: np.int32 array of length L with number of checks per layer
-    """
-    adj = _build_check_conflict_adjacency(H_csr)
-    color, L = _dsatur_coloring(adj)
-    if L == 0:
-        C = H_csr.shape[0]
-        return np.arange(C, dtype=np.int32), np.zeros(0, dtype=np.int32)
-
-    layers: List[List[int]] = [[] for _ in range(L)]
-    for chk, k in enumerate(color):
-        layers[int(k)].append(chk)
-
-    layer_sizes = np.array([len(layer) for layer in layers], dtype=np.int32)
-    perm_list: List[int] = []
-    for layer in layers:
-        perm_list.extend(layer)
-    check_permutation = np.asarray(perm_list, dtype=np.int32)
-    return check_permutation, layer_sizes
 
 
 def _clone_bench_state(args: Tuple, meta_base: Dict[str, Any]) -> Tuple[Tuple, Dict[str, Any]]:
@@ -285,16 +161,6 @@ class RelayBPDecoder:
         fast_max_unconverged_pct: Optional[
             float
         ] = None,  # Optional early exit threshold: stop when unconverged percentage <= this value (0.0-1.0)
-        scheduling: str = "flood-fill",  # "flood-fill" (default) or "layered" (block-layered for first K iterations)
-        layered_k_iters: int = 0,  # Number of layered iterations per leg (0 = disabled, only used when scheduling="layered")
-        layered_block_policy: str = "contiguous",  # "contiguous" (default), "permute", "strided_interleaving", "color", or "color_use_delta_trick"
-        layered_num_blocks: Optional[
-            int
-        ] = None,  # Explicit number of blocks (if None, computed from target_edges_per_block)
-        layered_target_edges_per_block: Optional[
-            int
-        ] = None,  # Target edges per block (default: 200000)
-        layered_block_seed: int = 42,  # Random seed for "permute" policy
         unconverged_correction: str = "first_leg",
         v2c_kernel: str = "btile",
         tail_max_active: int = 0,
@@ -347,45 +213,37 @@ class RelayBPDecoder:
                 If None, runs full num_sets relay legs. Default: None.
                 When using for difficult case collection, collect unconverged_indices across batches
                 and process them separately at the end with full num_sets.
-            scheduling: Iteration scheduling mode. "flood-fill" (default) processes all checks then all vars.
-                "layered" uses block-layered scheduling for first K iterations (Gauss-Seidel style), then
-                switches to flood-fill. Only supported in throughput mode.
-            layered_k_iters: Number of layered iterations per leg (default: 0, disabled). When scheduling="layered"
-                and layered_k_iters > 0, first K iterations use block-layered, remaining use flood-fill.
-                Only used when scheduling="layered".
             unconverged_correction: Correction returned for a lane with no valid solution in
                 any leg. "first_leg" (default, as in the Rust reference) returns the hard
                 decision at the end of the pre-iter leg, or of relay leg 1 when pre_iter is 0.
                 "last_leg" returns the hard decision at the end of the last leg that ran,
                 including a leg after which fast_max_unconverged_pct stops the decode.
 
-            v2c_kernel: Variable-to-check kernel in throughput mode with flood-fill scheduling.
+            v2c_kernel: Variable-to-check kernel.
                 "btile" (default) runs one variable per program; "vtile" runs VBLOCK variables
                 per program. Both give bitwise equal results.
-            tail_max_active: When > 0 (throughput mode), the c2v kernel and the "vtile" v2c
+            tail_max_active: When > 0, the c2v kernel and the "vtile" v2c
                 kernel are tuned a second time for this many active lanes, and those configs are
                 used for launches with at most this many active lanes. Results are bitwise
                 equal to tail_max_active=0.
-            done_check_interval: In throughput mode, the host reads the all-lanes-done flag
+            done_check_interval: The host reads the all-lanes-done flag
                 after every done_check_interval-th iteration of a leg and after its last
                 iteration (default 64). Iterations after all lanes are done leave every lane
                 unchanged, so results are bitwise equal for every value >= 1.
-            msg_layout: Column of a lane's messages in the [E, *] message buffers (throughput
-                mode, flood-fill). "lane" (default) uses the lane index with row stride B.
+            msg_layout: Column of a lane's messages in the [E, *] message buffers.
+                "lane" (default) uses the lane index with row stride B.
                 "slot" uses the lane's position in the leg's active list with row stride
                 min(B, B_active rounded up to 16). Both give bitwise equal results.
-            c2v_msg: Storage of check-to-variable messages (throughput mode, flood-fill, with
-                v2c_kernel="vtile"). "full" (default) stores each message. "code" stores one
+            c2v_msg: Storage of check-to-variable messages (with v2c_kernel="vtile"). "full" (default) stores each message. "code" stores one
                 byte per edge (sign and min1/min2 choice) plus the two outgoing magnitudes and
                 the parity bit per check; the v2c kernel rebuilds each message from them.
                 Both give bitwise equal results.
-            recompact_frac: In throughput mode, when > 0, at each host read of the all-done flag
+            recompact_frac: When > 0, at each host read of the all-done flag
                 (see done_check_interval) the active-lane list of the current leg is rebuilt if
                 at most recompact_frac of its lanes are still active; with msg_layout="slot" the
                 variable-to-check messages move to the new slots. Results are bitwise equal
                 for every value in [0, 1).
-            parity: How the per-iteration parity check is computed (throughput mode,
-                flood-fill, v2c_kernel="vtile"). "gather" (default) sums each check's hard
+            parity: How the per-iteration parity check is computed (with v2c_kernel="vtile"). "gather" (default) sums each check's hard
                 decisions. "sparse" clears a [B, C] parity buffer in c2v and flips it in v2c
                 for every variable with hard decision 1. Both give bitwise equal results.
             mu_dtype: Storage of variable-to-check messages. "same" (default) uses data_type.
@@ -393,7 +251,7 @@ class RelayBPDecoder:
                 saturated to [-60000, 60000]; they are converted to fp32 when loaded and all
                 arithmetic stays fp32. Results differ from "same" by the rounding and the
                 saturation of those messages.
-            overlap_select: In throughput mode with flood-fill scheduling, run each
+            overlap_select: Run each
                 iteration's parity, select and freeze kernels on a second CUDA stream, and
                 launch the next iteration's c2v kernel before they finish (except before a
                 host read of the all-done flag). v2c waits for the previous freeze. Results
@@ -401,7 +259,7 @@ class RelayBPDecoder:
             refill: When True, decode keeps a fixed number of shots in flight and starts
                 the next shot in a slot as soon as its shot finishes. Requires
                 algo="relay", pre_iter >= 1, one GPU,
-                gamma_draw="broadcast", flood-fill scheduling, a constant or absent
+                gamma_draw="broadcast", a constant or absent
                 normalized_min_sum_alpha, overlap_select=False, recompact_frac=0 and
                 fast_max_unconverged_pct=None. decode then rejects init_posterior,
                 init_gamma, skip_relay_legs, pre_iter_override, return_last_posterior and
@@ -413,31 +271,30 @@ class RelayBPDecoder:
         Raises:
             ValueError: If unconverged_correction is not one of UNCONVERGED_CORRECTIONS, or
                 v2c_kernel is not "btile" or "vtile", tail_max_active < 0, or
-                done_check_interval < 1, or msg_layout is not "lane" or "slot", or is "slot"
-                with layered scheduling, or c2v_msg is not "full" or
-                "code", or is "code" without v2c_kernel="vtile" or with layered scheduling,
-                or refill=True with an unsupported option (see ``refill``).
+                done_check_interval < 1, or msg_layout is not "lane" or "slot", or c2v_msg is
+                not "full" or "code", or is "code" without v2c_kernel="vtile", or
+                refill=True with an unsupported option (see ``refill``).
         """
         if c2v_msg not in ("full", "code"):
             raise ValueError(f"c2v_msg must be 'full' or 'code' (got {c2v_msg!r})")
-        if c2v_msg == "code" and (v2c_kernel != "vtile" or scheduling != "flood-fill"):
-            raise ValueError("c2v_msg='code' requires v2c_kernel='vtile' and flood-fill")
+        if c2v_msg == "code" and v2c_kernel != "vtile":
+            raise ValueError("c2v_msg='code' requires v2c_kernel='vtile'")
         self._c2v_code = c2v_msg == "code"
         if not 0.0 <= float(recompact_frac) < 1.0:
             raise ValueError(f"recompact_frac must be in [0, 1) (got {recompact_frac})")
         self._recompact_frac = float(recompact_frac)
         if parity not in ("gather", "sparse"):
             raise ValueError(f"parity must be 'gather' or 'sparse' (got {parity!r})")
-        if parity == "sparse" and (v2c_kernel != "vtile" or scheduling != "flood-fill"):
-            raise ValueError("parity='sparse' requires v2c_kernel='vtile' and flood-fill")
+        if parity == "sparse" and v2c_kernel != "vtile":
+            raise ValueError("parity='sparse' requires v2c_kernel='vtile'")
         self._sparse_par = parity == "sparse"
         if mu_dtype not in ("same", "float16"):
             raise ValueError(f"mu_dtype must be 'same' or 'float16' (got {mu_dtype!r})")
         if mu_dtype == "float16" and (c2v_msg != "code" or data_type != "float32"):
             raise ValueError("mu_dtype='float16' requires c2v_msg='code' and data_type='float32'")
         self._mu16 = mu_dtype == "float16"
-        if overlap_select and (parity == "sparse" or scheduling != "flood-fill"):
-            raise ValueError("overlap_select requires flood-fill and parity='gather'")
+        if overlap_select and parity == "sparse":
+            raise ValueError("overlap_select requires parity='gather'")
         self._overlap = bool(overlap_select)
         self._side_streams: Dict[int, Any] = {}
         self._ev_v2c: Dict[int, Any] = {}
@@ -445,8 +302,6 @@ class RelayBPDecoder:
         self._sel_pending = False
         if msg_layout not in ("lane", "slot"):
             raise ValueError(f"msg_layout must be 'lane' or 'slot' (got {msg_layout!r})")
-        if msg_layout == "slot" and scheduling != "flood-fill":
-            raise ValueError("msg_layout='slot' requires flood-fill scheduling")
         self._msg_slot = msg_layout == "slot"
         if int(done_check_interval) < 1:
             raise ValueError(f"done_check_interval must be >= 1 (got {done_check_interval})")
@@ -480,8 +335,6 @@ class RelayBPDecoder:
             raise ValueError("offset_min_sum_beta must be >= 0")
         # Store parameters
         self.H_csr = H_csr
-        # Store check_permutation if used (needed for syndrome permutation in adapter)
-        self.check_permutation = None
         self.error_priors = error_priors
         self.pre_iter = pre_iter
         self.num_sets = num_sets
@@ -555,14 +408,6 @@ class RelayBPDecoder:
 
         self.alpha_iteration_scaling_factor = float(alpha_iteration_scaling_factor or 1.0)
 
-        # Scheduling validation
-        scheduling_norm = (scheduling or "flood-fill").strip().lower()
-        if scheduling_norm not in ("flood-fill", "layered"):
-            raise ValueError(
-                f"Unknown scheduling '{scheduling_norm}'. Use 'flood-fill' or 'layered'."
-            )
-        self.scheduling = scheduling_norm
-        self.layered_k_iters = int(layered_k_iters) if layered_k_iters is not None else 0
         # Explicit gammas (for relay legs only). Replicate on each GPU as [K,V] fp32.
         self.explicit_gammas_per_gpu = None
         if explicit_gammas is not None:
@@ -597,213 +442,15 @@ class RelayBPDecoder:
                 gd_gpu = torch.from_numpy(gd).to(device_str, dtype=self.dtype)
                 self.gamma_dist_interval_by_error_per_gpu.append(gd_gpu)
 
-        # Set up device (availability already validated above)
-
-        # Build block metadata for layered scheduling
-        # For "permute", "strided_interleaving", and "color" policies, we need to apply
-        # a permutation before building graphs
-        self.block_metadata = None
-        self.block_overlap_stats = None
-        self._color_layer_sizes: Optional[np.ndarray] = None
-        self.layered_block_policy = layered_block_policy
-        self._use_delta_trick: bool = (
-            self.scheduling == "layered" and layered_block_policy == "color_use_delta_trick"
-        )
-        check_permutation: Optional[np.ndarray] = None
-        if self.scheduling == "layered":
-            # Validate layered_block_policy
-            if layered_block_policy not in (
-                "contiguous",
-                "permute",
-                "strided_interleaving",
-                "color",
-                "color_use_delta_trick",
-            ):
-                raise ValueError(
-                    f"layered_block_policy must be 'contiguous', 'permute', 'strided_interleaving', 'color', "
-                    f"or 'color_use_delta_trick', got {layered_block_policy!r}"
-                )
-
-            # Apply check permutation if needed
-            if layered_block_policy == "permute":
-                # Random permutation of checks (deterministic with seed)
-                # Use default_rng to avoid global RNG state mutation
-                rng = np.random.default_rng(layered_block_seed)
-                check_permutation = rng.permutation(self.H_csr.shape[0]).astype(np.int32)
-                # Store permutation for syndrome reordering in adapter
-                self.check_permutation = check_permutation
-            elif layered_block_policy == "strided_interleaving":
-                # Cyclic interleaving: check k goes to group (k % num_groups)
-                # Exploits quasi-cyclic structure of bicycle codes to spread checks across blocks.
-                if layered_num_blocks is None:
-                    raise ValueError(
-                        "layered_block_policy='strided_interleaving' requires layered_num_blocks to be set"
-                    )
-                C = self.H_csr.shape[0]
-                num_groups = int(layered_num_blocks)
-                check_permutation = np.array(
-                    [i for g in range(num_groups) for i in range(g, C, num_groups)],
-                    dtype=np.int32,
-                )
-                self.check_permutation = check_permutation
-            elif layered_block_policy in ("color", "color_use_delta_trick"):
-                # Conflict-free layers via DSATUR coloring. Each layer contains checks that do not
-                # share variables (overlap=0 within a layer). We build a permutation that groups
-                # layers contiguously.
-                check_permutation, layer_sizes = _color_layers_from_H(self.H_csr)
-                self.check_permutation = check_permutation
-                self._color_layer_sizes = layer_sizes
-
         # Create graph on each GPU (read-only, can be replicated).
-        # Apply check_permutation if it was computed above.
         self.graphs = []
         for gpu_id in self.device_ids:
             device_str = self._device_strs[gpu_id]
-            graph = CSRGraph(H_csr, device_str, check_permutation=check_permutation)
-            self.graphs.append(graph)
+            self.graphs.append(CSRGraph(H_csr, device_str))
 
         # Set graph shape info
         self.C, self.V = self.graphs[0].C, self.graphs[0].V
         self.E = self.graphs[0].E
-
-        # Build block metadata for layered scheduling
-        if self.scheduling == "layered":
-            graph0 = self.graphs[0]
-
-            # First, construct block check ranges and variable lists depending on policy
-            if (
-                layered_block_policy in ("color", "color_use_delta_trick")
-                and self._color_layer_sizes is not None
-            ):
-                # One block per color layer; after applying check_permutation, each layer
-                # occupies a contiguous range of checks.
-                layer_sizes = self._color_layer_sizes
-                num_blocks = int(layer_sizes.shape[0])
-                block_chk_start_cpu = np.zeros(num_blocks, dtype=np.int32)
-                block_chk_end_cpu = np.zeros(num_blocks, dtype=np.int32)
-                offset = 0
-                for b in range(num_blocks):
-                    block_chk_start_cpu[b] = offset
-                    offset += int(layer_sizes[b])
-                    block_chk_end_cpu[b] = offset
-
-                # Build per-block variable lists using the same CSR-based logic as build_block_metadata
-                chk_ptr_host = graph0.chk_ptr.cpu().numpy()
-                chk_edges_host = graph0.chk_edges.cpu().numpy()
-                edge_var_host = graph0.edge_var.cpu().numpy()
-
-                block_vars_list: List[List[int]] = []
-                block_var_ptr_list = [0]
-
-                for b in range(num_blocks):
-                    chk_start = int(block_chk_start_cpu[b])
-                    chk_end = int(block_chk_end_cpu[b])
-
-                    e0 = chk_ptr_host[chk_start]
-                    e1 = chk_ptr_host[chk_end]
-
-                    if e1 > e0:
-                        all_edge_ids = chk_edges_host[e0:e1]
-                        all_var_ids = edge_var_host[all_edge_ids]
-                        block_vars_sorted = np.unique(all_var_ids).astype(np.int32)
-                    else:
-                        block_vars_sorted = np.array([], dtype=np.int32)
-
-                    block_vars_list.append(block_vars_sorted.tolist())
-                    block_var_ptr_list.append(block_var_ptr_list[-1] + len(block_vars_sorted))
-
-                total_vars = block_var_ptr_list[-1]
-                block_vars_flat = np.zeros(total_vars, dtype=np.int32)
-                for b, var_list in enumerate(block_vars_list):
-                    start = block_var_ptr_list[b]
-                    end = block_var_ptr_list[b + 1]
-                    block_vars_flat[start:end] = var_list
-
-                dev = graph0.chk_ptr.device
-                block_chk_start = torch.from_numpy(block_chk_start_cpu).to(dev)
-                block_chk_end = torch.from_numpy(block_chk_end_cpu).to(dev)
-                block_var_ptr = torch.from_numpy(np.array(block_var_ptr_list, dtype=np.int32)).to(
-                    dev
-                )
-                block_vars = torch.from_numpy(block_vars_flat).to(dev)
-
-                block_var_ptr_cpu = block_var_ptr.cpu().numpy()
-            else:
-                # Default edge-balanced block construction (contiguous / permute / strided_interleaving)
-                block_chk_start, block_chk_end, block_var_ptr, block_vars, num_blocks = (
-                    graph0.build_block_metadata(
-                        num_blocks=layered_num_blocks,
-                        target_edges_per_block=layered_target_edges_per_block,
-                    )
-                )
-                block_chk_start_cpu = block_chk_start.cpu().numpy()
-                block_chk_end_cpu = block_chk_end.cpu().numpy()
-                block_var_ptr_cpu = block_var_ptr.cpu().numpy()
-
-            # Compute block overlap diagnostics (for debugging/validation)
-            block_overlap_stats = self._compute_block_overlap_stats(
-                block_chk_start_cpu,
-                block_chk_end_cpu,
-                block_var_ptr_cpu,
-                block_vars.cpu().numpy(),
-            )
-
-            # Log block statistics for validation/optimization
-            import logging
-
-            logger = logging.getLogger(__name__)
-            if logger.isEnabledFor(logging.INFO):
-                logger.info(
-                    f"Layered scheduling: {num_blocks} blocks, policy='{layered_block_policy}'"
-                )
-                logger.info(
-                    f"  Inter-block overlap (adj blocks share): "
-                    f"avg={block_overlap_stats['avg_overlap']:.3f}, "
-                    f"min={block_overlap_stats['min_overlap']:.3f}, "
-                    f"max={block_overlap_stats['max_overlap']:.3f}"
-                )
-                if "max_intra_block_overlap" in block_overlap_stats:
-                    logger.info(
-                        f"  Max intra-block overlap (max checks/var within block): "
-                        f"{block_overlap_stats['max_intra_block_overlap']}"
-                    )
-                # Per-block details at DEBUG level
-                if logger.isEnabledFor(logging.DEBUG):
-                    chk_ptr_host = graph0.chk_ptr.cpu().numpy()
-                    for b in range(num_blocks):
-                        chk_start = int(block_chk_start_cpu[b])
-                        chk_end = int(block_chk_end_cpu[b])
-                        var_start = int(block_var_ptr_cpu[b])
-                        var_end = int(block_var_ptr_cpu[b + 1])
-                        e0 = chk_ptr_host[chk_start]
-                        e1 = chk_ptr_host[chk_end]
-                        edges_in_block = e1 - e0
-                        vars_in_block = var_end - var_start
-                        overlap_ratio = (
-                            block_overlap_stats["overlap_ratios"][b - 1] if b > 0 else 0.0
-                        )
-                        logger.debug(
-                            f"  Block {b}: checks [{chk_start}, {chk_end}), "
-                            f"edges={edges_in_block}, vars={vars_in_block}, "
-                            f"overlap_with_prev={overlap_ratio:.3f}"
-                        )
-
-            # Store metadata and CPU copies
-            self.block_metadata = {
-                "block_chk_start": block_chk_start,
-                "block_chk_end": block_chk_end,
-                "block_var_ptr": block_var_ptr,
-                "block_vars": block_vars,
-                "num_blocks": num_blocks,
-                "block_chk_start_cpu": block_chk_start_cpu,
-                "block_chk_end_cpu": block_chk_end_cpu,
-                "block_var_ptr_cpu": block_var_ptr_cpu,
-                "overlap_stats": block_overlap_stats,
-            }
-            self._block_chk_start_cpu = block_chk_start_cpu
-            self._block_chk_end_cpu = block_chk_end_cpu
-            self._block_var_ptr_cpu = block_var_ptr_cpu
-            self.block_overlap_stats = block_overlap_stats
 
         # Compute log prior ratios (Rust: log_prior_ratios)
         log_ratios = compute_log_prior_ratios(error_priors)
@@ -837,8 +484,6 @@ class RelayBPDecoder:
             self.wj_per_gpu[gpu_id] = self.wj.to(device_str)
 
 
-
-
         self.refill = bool(refill)
         self.refill_slots = int(refill_slots)
         self.refill_interval = int(refill_interval)
@@ -866,8 +511,6 @@ class RelayBPDecoder:
         # Pre-allocate device tensors (will be allocated in decode)
         # Per-GPU tensor caches for multi-GPU support
         self._device_tensors_per_gpu = {gpu_id: {} for gpu_id in self.device_ids}
-        # Cache dummy L tensor per GPU (used when L is not allocated but kernel requires valid pointer)
-        self._dummy_L_per_gpu = {}
 
         # Optional logging for cached tuning usage
         self._tune_log = os.getenv("RELAY_TUNE_VERBOSE", "0") == "1"
@@ -923,74 +566,6 @@ class RelayBPDecoder:
             self.wj[cols] = saved_self_wj
 
         return _restore
-
-    def _compute_block_overlap_stats(
-        self, block_chk_start, block_chk_end, block_var_ptr, block_vars
-    ):
-        """Compute block overlap statistics for diagnostics.
-
-        Returns:
-            dict with overlap metrics:
-            - var_counts: list of variable counts per block
-            - overlap_ratios: list of overlap ratios between adjacent blocks
-            - avg_overlap: average overlap ratio
-            - max_intra_block_overlap: maximum checks-per-variable within any single block
-        """
-        num_blocks = len(block_chk_start)
-        var_counts = []
-        overlap_ratios = []
-
-        # Get variable sets for each block
-        block_var_sets = []
-        for b in range(num_blocks):
-            var_start = int(block_var_ptr[b])
-            var_end = int(block_var_ptr[b + 1])
-            var_set = set(block_vars[var_start:var_end])
-            block_var_sets.append(var_set)
-            var_counts.append(len(var_set))
-
-        # Compute max intra-block overlap (max checks per variable within a block)
-        max_intra = 0
-        if hasattr(self, "graphs") and self.graphs:
-            chk_ptr_host = self.graphs[0].chk_ptr.cpu().numpy().astype(np.int32)
-            edge_var_host = self.graphs[0].edge_var.cpu().numpy().astype(np.int32)
-            for b in range(num_blocks):
-                chk_start = int(block_chk_start[b])
-                chk_end = int(block_chk_end[b])
-                var_counts_in_block: Dict[int, int] = {}
-                for c in range(chk_start, chk_end):
-                    e0 = chk_ptr_host[c]
-                    e1 = chk_ptr_host[c + 1]
-                    for e in range(e0, e1):
-                        v = int(edge_var_host[e])
-                        var_counts_in_block[v] = var_counts_in_block.get(v, 0) + 1
-                if var_counts_in_block:
-                    local_max = max(var_counts_in_block.values())
-                    if local_max > max_intra:
-                        max_intra = local_max
-
-        # Compute overlap between adjacent blocks
-        for b in range(num_blocks - 1):
-            var_set_i = block_var_sets[b]
-            var_set_j = block_var_sets[b + 1]
-            intersection = var_set_i & var_set_j
-            min_size = min(len(var_set_i), len(var_set_j))
-            if min_size > 0:
-                overlap_ratio = len(intersection) / min_size
-            else:
-                overlap_ratio = 0.0
-            overlap_ratios.append(overlap_ratio)
-
-        avg_overlap = np.mean(overlap_ratios) if overlap_ratios else 0.0
-
-        return {
-            "var_counts": var_counts,
-            "overlap_ratios": overlap_ratios,
-            "avg_overlap": float(avg_overlap),
-            "min_overlap": float(min(overlap_ratios)) if overlap_ratios else 0.0,
-            "max_overlap": float(max(overlap_ratios)) if overlap_ratios else 0.0,
-            "max_intra_block_overlap": int(max_intra),
-        }
 
     @staticmethod
     def _select_bench_check_ok(tensors: Dict) -> torch.Tensor:
@@ -1127,10 +702,6 @@ class RelayBPDecoder:
             c2v_key["c2v_msg"] = "code"
         if self._mu16:
             c2v_key["mu_dtype"] = "float16"
-        dummy_L = self._dummy_L_per_gpu.get(gpu_idx)
-        if dummy_L is None:
-            dummy_L = torch.zeros(1, 1, dtype=self.dtype, device=device_str)
-            self._dummy_L_per_gpu[gpu_idx] = dummy_L
 
         def _c2v_grid_fn(cfg):
             bt = int(cfg.get("BTILE", self.cfg.btile))
@@ -1164,12 +735,6 @@ class RelayBPDecoder:
                 use_alpha=use_alpha,
                 use_beta=use_beta,
                 dtype_enum=self._dtype_enum,
-                chk_start=0,
-                chk_end=0,
-                edge_var=graph.edge_var,
-                L=dummy_L,
-                V=self.V,
-                use_delta=False,
             ),
             number=20,
             grid_fn=_c2v_grid_fn,
@@ -1224,11 +789,6 @@ class RelayBPDecoder:
                 WRITE_HARD=True,
                 WRITE_LAM=False,
                 dtype_enum=self._dtype_enum,
-                block_vars=(
-                    graph.var_edges[:1] if graph.var_edges.shape[0] > 0 else graph.var_ptr[:1]
-                ),
-                block_var_ptr=graph.var_ptr[:2],
-                block_idx=-1,
             ),
             number=20,
             grid_fn=_v2c_grid_fn,
@@ -1378,7 +938,7 @@ class RelayBPDecoder:
         self._rc_select_warps = int(saved.get("num_warps", 1))
 
         self._resolve_tail_configs(
-            B, B_active, active_idx, tensors, graph, gpu_idx, dummy_L, alpha, beta, use_alpha,
+            B, B_active, active_idx, tensors, graph, gpu_idx, alpha, beta, use_alpha,
             use_beta, log_prior_ratios, c2v_key,
         )  # fmt: skip
 
@@ -1491,7 +1051,6 @@ class RelayBPDecoder:
         tensors: Dict,
         graph: "CSRGraph",
         gpu_idx: int,
-        dummy_L: torch.Tensor,
         alpha: float,
         beta: float,
         use_alpha: bool,
@@ -1544,12 +1103,6 @@ class RelayBPDecoder:
                 use_alpha=use_alpha,
                 use_beta=use_beta,
                 dtype_enum=self._dtype_enum,
-                chk_start=0,
-                chk_end=0,
-                edge_var=graph.edge_var,
-                L=dummy_L,
-                V=self.V,
-                use_delta=False,
             ),
             number=20,
             grid_fn=_c2v_tail_grid,
@@ -1758,9 +1311,6 @@ class RelayBPDecoder:
             tensors["chk_m1"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
             tensors["chk_m2"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
             tensors["chk_sp"] = torch.zeros(self.C, B, dtype=torch.uint8, device=device_str)
-        # Optional L tensor for delta-trick layered scheduling (only used when self._use_delta_trick)
-        if self._use_delta_trick:
-            tensors["L"] = torch.zeros(B, self.V, dtype=self.dtype, device=device_str)
 
 
         self._device_tensors_per_gpu[gpu_id][B] = tensors
@@ -1792,8 +1342,6 @@ class RelayBPDecoder:
         # These MUST be reset as they contain state from previous decode calls
         tensors["muT"].zero_()
         tensors["nuT"].zero_()
-        if "L" in tensors:
-            tensors["L"].zero_()
 
         # Reset beliefs that are used in first iteration BEFORE being overwritten
         # posterior_ratios is used in gamma mixing in the first iteration, so must be clean
@@ -1814,8 +1362,6 @@ class RelayBPDecoder:
 
         # Note: syndrome is NOT zeroed here because it's immediately overwritten
         # with new syndrome values, avoiding redundant work.
-
-
 
 
     def _reset_lanes(
@@ -1915,17 +1461,8 @@ class RelayBPDecoder:
         B_active: int = None,
         graph: "CSRGraph" = None,
         gpu_idx: int = 0,
-        chk_start: int = 0,
-        chk_end: int = 0,
-        use_delta: bool = False,
     ):
-        """Launch C2V BTILE kernel with optional block range for layered scheduling.
-
-        Args:
-            chk_start: Start check index for block-layered (0 = all checks)
-            chk_end: End check index for block-layered (0 = all checks, means C)
-            use_delta: If True, use delta-trick mode (requires L tensor to be allocated)
-        """
+        """Launch the C2V BTILE kernel over all checks."""
         if graph is None:
             graph = self.graphs[gpu_idx]
         device_str = f"{self.device_type}:{self.device_ids[gpu_idx]}"
@@ -1947,18 +1484,7 @@ class RelayBPDecoder:
         if self._rc_c2v_tail is not None and B_active <= self._tail_max_active:
             c2v_block, btile, c2v_warps, c2v_stages = self._rc_c2v_tail
         grid_dim1 = (B_active + btile - 1) // btile
-        grid_dim0 = (chk_end - chk_start) if chk_end > 0 else self.C
-        grid = (grid_dim0, grid_dim1)
-
-        L_tensor = tensors.get("L")
-        if L_tensor is None and use_delta:
-            raise RuntimeError("Delta-trick mode requires L tensor to be allocated")
-        if L_tensor is None:
-            if gpu_idx not in self._dummy_L_per_gpu:
-                self._dummy_L_per_gpu[gpu_idx] = torch.zeros(
-                    1, 1, dtype=self.dtype, device=device_str
-                )
-            L_tensor = self._dummy_L_per_gpu[gpu_idx]
+        grid = (self.C, grid_dim1)
         c2v_min_sum_btile_kernel[grid](
             tensors["muT"],
             tensors["nuT"],
@@ -1978,12 +1504,6 @@ class RelayBPDecoder:
             self._dtype_enum,
             c2v_block,
             btile,
-            chk_start,
-            chk_end,
-            graph.edge_var,
-            L_tensor,
-            self.V,
-            use_delta,
             S=self._msg_stride(B, B_active),
             MSG_SLOT=self._msg_slot,
             **self._code_kwargs(tensors, graph, with_edge_chk=False),
@@ -2160,19 +1680,11 @@ class RelayBPDecoder:
         graph: "CSRGraph" = None,
         log_prior_ratios: torch.Tensor = None,
         gpu_idx: int = 0,
-        block_vars: torch.Tensor = None,
-        block_var_ptr: torch.Tensor = None,
-        block_idx: int = -1,
         prior_batched: bool = False,
     ):
-        """Launch variable-to-check BTILE kernel with fused gamma mixing.
+        """Launch the variable-to-check kernel (btile or vtile) with fused gamma mixing.
 
         Note: posterior_ratios is always stored (required for next iteration's gamma mixing).
-
-        Args:
-            block_vars: Variable indices for block-layered (None = all vars)
-            block_var_ptr: Prefix sum for block_vars (None = not used)
-            block_idx: Block index for block-layered (-1 = flood-fill, use all vars)
         """
         if graph is None:
             graph = self.graphs[gpu_idx]
@@ -2185,29 +1697,9 @@ class RelayBPDecoder:
 
         # Use pre-resolved config
         btile = self._rc_v2c_btile
-        grid_dim1 = (B_active + btile - 1) // btile
-        if block_idx >= 0 and block_var_ptr is not None:
-            block_var_ptr_cpu = self._block_var_ptr_cpu
-            var_start = int(block_var_ptr_cpu[block_idx])
-            var_end = int(block_var_ptr_cpu[block_idx + 1])
-            grid_dim0 = var_end - var_start
-        else:
-            grid_dim0 = self.V
-        grid = (grid_dim0, grid_dim1)
+        grid = (self.V, (B_active + btile - 1) // btile)
 
-        # Block-layered vs flood-fill tensor selection
-        if block_idx >= 0 and block_vars is not None and block_var_ptr is not None:
-            block_vars_actual = block_vars
-            block_var_ptr_actual = block_var_ptr
-            block_idx_actual = block_idx
-        else:
-            block_vars_actual = (
-                graph.var_edges[:1] if graph.var_edges.shape[0] > 0 else graph.var_ptr[:1]
-            )
-            block_var_ptr_actual = graph.var_ptr[:2]
-            block_idx_actual = -1
-
-        if self._v2c_kernel == "vtile" and block_idx_actual < 0:
+        if self._v2c_kernel == "vtile":
             vb, vbt, vwarps, vstages = self._rc_v2c_vt
             if self._rc_v2c_vt_tail is not None and B_active <= self._tail_max_active:
                 vb, vbt, vwarps, vstages = self._rc_v2c_vt_tail
@@ -2262,9 +1754,6 @@ class RelayBPDecoder:
             BTILE=btile,
             WRITE_HARD=write_hard,
             WRITE_LAM=False,
-            block_vars=block_vars_actual,
-            block_var_ptr=block_var_ptr_actual,
-            block_idx=block_idx_actual,
             PRIOR_BATCHED=prior_batched,
             S=self._msg_stride(B, B_active),
             MSG_SLOT=self._msg_slot,
@@ -2335,7 +1824,6 @@ class RelayBPDecoder:
             num_warps=self._rc_parity_warps,
             num_stages=self._rc_parity_stages,
         )
-
 
 
     def _check_parity_and_select(
@@ -2569,8 +2057,7 @@ class RelayBPDecoder:
         Raises:
             ValueError: If fast_max_unconverged_pct is not None, gamma_draw is not "broadcast",
                 algo is not "relay", more than one GPU is used,
-                normalized_min_sum_alpha is 0 (alpha schedule), scheduling is not
-                "flood-fill", recompact_frac > 0, overlap_select is set, pre_iter < 1,
+                normalized_min_sum_alpha is 0 (alpha schedule), recompact_frac > 0, overlap_select is set, pre_iter < 1,
                 set_max_iter < 1 with num_sets > 0, refill_slots < 1 or refill_interval < 1.
                 The message names the option.
         """
@@ -2580,7 +2067,6 @@ class RelayBPDecoder:
             ("algo", self.algo != "relay"),
             ("device", self.num_gpus > 1),
             ("normalized_min_sum_alpha", self.normalized_min_sum_alpha == 0),
-            ("scheduling", self.scheduling != "flood-fill"),
             ("recompact_frac", self._recompact_frac > 0.0),
             ("overlap_select", self._overlap),
             ("pre_iter", not self.pre_iter or self.pre_iter < 1),
@@ -2795,156 +2281,36 @@ class RelayBPDecoder:
         # Compute Rust-like alpha schedule
         self._alpha_current = self._alpha_for(t)
 
-        # Build active lane compaction for efficiency (only for non-throughput mode)
-        # In throughput mode we keep the caller-provided active index set.
-        # For batch=1, skip expensive compaction (always active, no sync needed)
         compact_active_idx, compact_B_active = local_active_idx, local_B_active
 
         # Message passing: C2V and V2C
         if local_B_active == 0:
             pass  # nothing to do for BTILE kernels this iteration
         else:
-            # Check if we should use layered scheduling for this iteration.
-            # layered_k_iters semantics:
-            #   0  -> flood-fill only (no layered iterations)
-            #  <0  -> always layered (all iterations in layered mode)
-            #  >0  -> use layered for first K iterations, then flood-fill
-            use_layered = (
-                self.scheduling == "layered"
-                and self.block_metadata is not None
-                and (self.layered_k_iters < 0 or t < self.layered_k_iters)
-            )
-
-            if use_layered:
-                # Block-layered scheduling: process blocks sequentially
-                block_meta = self.block_metadata
-                num_blocks = block_meta["num_blocks"]
-                block_chk_start = block_meta["block_chk_start"]
-                block_chk_end = block_meta["block_chk_end"]
-                block_var_ptr = block_meta["block_var_ptr"]
-                block_vars = block_meta["block_vars"]
-
-                # Rotate block order (simple rotation: shift by iteration)
-                # This helps with early syndrome drop by varying block processing order
-                block_perm = [(t + b) % num_blocks for b in range(num_blocks)]
-
-                # Use CPU-side precomputed ranges
-                block_chk_start_cpu = block_meta["block_chk_start_cpu"]
-                block_chk_end_cpu = block_meta["block_chk_end_cpu"]
-                block_var_ptr_cpu = block_meta["block_var_ptr_cpu"]
-
-                if self.layered_block_policy == "color_use_delta_trick":
-                    # Delta-trick layered path: use modified C2V that updates L in-place
-                    for block_idx_perm in block_perm:
-                        chk_start = int(block_chk_start_cpu[block_idx_perm])
-                        chk_end = int(block_chk_end_cpu[block_idx_perm])
-                        if chk_end <= chk_start:
-                            continue
-                        var_start = int(block_var_ptr_cpu[block_idx_perm])
-                        var_end = int(block_var_ptr_cpu[block_idx_perm + 1])
-                        if var_end <= var_start:
-                            continue
-                        # C2V delta-trick for this block (updates nuT and L)
-                        self._launch_c2v_btile(
-                            tensors,
-                            B,
-                            local_active_idx,
-                            local_B_active,
-                            graph=graph,
-                            gpu_idx=gpu_idx,
-                            chk_start=chk_start,
-                            chk_end=chk_end,
-                            use_delta=True,
-                        )
-                    # After all blocks, update posterior_ratios and hard_dec from L
-                    BLOCK_V = 128
-                    bt = BLOCK_V
-                    grid_dim1 = (local_B_active + bt - 1) // bt
-                    grid = (self.V, grid_dim1)
-                    post_from_L_kernel[grid](
-                        tensors["L"],
-                        tensors["posterior_ratios"],
-                        tensors["hard_dec"],
-                        local_active_idx,
-                        B,
-                        local_B_active,
-                        self.V,
-                        dtype_enum=self._dtype_enum,
-                        BLOCK_V=BLOCK_V,
-                    )
-                else:
-                    for block_idx_perm in block_perm:
-                        chk_start = int(block_chk_start_cpu[block_idx_perm])
-                        chk_end = int(block_chk_end_cpu[block_idx_perm])
-
-                        # Skip empty blocks (can occur with edge-balanced splitting on irregular degree distributions)
-                        if chk_end <= chk_start:
-                            continue
-
-                        # Get variable range for this block
-                        var_start = int(block_var_ptr_cpu[block_idx_perm])
-                        var_end = int(block_var_ptr_cpu[block_idx_perm + 1])
-
-                        # Skip if no variables in this block
-                        if var_end <= var_start:
-                            continue
-
-                        # C2V for block
-                        self._launch_c2v_btile(
-                            tensors,
-                            B,
-                            local_active_idx,
-                            local_B_active,
-                            graph=graph,
-                            gpu_idx=gpu_idx,
-                            chk_start=chk_start,
-                            chk_end=chk_end,
-                        )
-                        # V2C for block vars
-                        self._launch_v2c_btile(
-                            tensors,
-                            B,
-                            write_hard=True,
-                            active_idx=local_active_idx,
-                            B_active=local_B_active,
-                            graph=graph,
-                            log_prior_ratios=log_prior_ratios,
-                            gpu_idx=gpu_idx,
-                            block_vars=block_vars,
-                            block_var_ptr=block_var_ptr,
-                            block_idx=block_idx_perm,
-                            prior_batched=prior_batched,
-                        )
-            else:
-                # Flood-fill scheduling: process all checks then all vars
-                if not c2v_pre_launched:
-                    self._launch_c2v_btile(
-                        tensors,
-                        B,
-                        local_active_idx,
-                        local_B_active,
-                        graph=graph,
-                        gpu_idx=gpu_idx,
-                    )
-                self._wait_select()
-                self._launch_v2c_btile(
+            # Process all checks, then all variables
+            if not c2v_pre_launched:
+                self._launch_c2v_btile(
                     tensors,
                     B,
-                    write_hard=True,
-                    active_idx=local_active_idx,
-                    B_active=local_B_active,
+                    local_active_idx,
+                    local_B_active,
                     graph=graph,
-                    log_prior_ratios=log_prior_ratios,
                     gpu_idx=gpu_idx,
-                    block_vars=None,
-                    block_var_ptr=None,
-                    block_idx=-1,
-                    prior_batched=prior_batched,
                 )
+            self._wait_select()
+            self._launch_v2c_btile(
+                tensors,
+                B,
+                write_hard=True,
+                active_idx=local_active_idx,
+                B_active=local_B_active,
+                graph=graph,
+                log_prior_ratios=log_prior_ratios,
+                gpu_idx=gpu_idx,
+                prior_batched=prior_batched,
+            )
 
         # Check parity and select solutions every iteration
-        # Use compacted indices in non-throughput mode; in throughput mode we
-        # pass through the caller-provided active index set.
         side = None
         if self._overlap:
             dev = torch.cuda.current_device()
@@ -3158,22 +2524,6 @@ class RelayBPDecoder:
         )
         # Delta-trick: initialize L to current marginals (lam_mixed + sum(nu)) for this phase
         # by running one standard V2C pass, then copying posterior_ratios -> L.
-        if self._use_delta_trick:
-            self._launch_v2c_btile(
-                tensors,
-                B,
-                write_hard=True,
-                active_idx=None,
-                B_active=None,
-                graph=graph,
-                log_prior_ratios=log_prior_ratios,
-                gpu_idx=gpu_idx,
-                block_vars=None,
-                block_var_ptr=None,
-                block_idx=-1,
-                prior_batched=prior_batched,
-            )
-            tensors["L"].copy_(tensors["posterior_ratios"])
 
         # Pre-iterations (T0) with uniform gamma0 (ordered memory phase)
         if self.algo == "plain":
@@ -3402,23 +2752,6 @@ class RelayBPDecoder:
                 gpu_idx=gpu_idx,
                 prior_batched=prior_batched,
             )
-            # Re-initialize L for delta-trick to current marginals (lam_mixed + sum(nu)) for this leg.
-            if self._use_delta_trick:
-                self._launch_v2c_btile(
-                    tensors,
-                    B,
-                    write_hard=True,
-                    active_idx=active_idx,
-                    B_active=B_active,
-                    graph=graph,
-                    log_prior_ratios=log_prior_ratios,
-                    gpu_idx=gpu_idx,
-                    block_vars=None,
-                    block_var_ptr=None,
-                    block_idx=-1,
-                    prior_batched=prior_batched,
-                )
-                tensors["L"].copy_(tensors["posterior_ratios"])
 
             # Reset per-set valid flags so only one success can be counted in this set
             tensors["valid_solutions"].fill_(0)

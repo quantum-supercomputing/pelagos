@@ -37,7 +37,17 @@ except Exception:
 from .decoder import RelayBPDecoder as TritonDecoder
 
 # backend_config keys of removed decoder options; passing one raises ValueError.
-_REMOVED_BACKEND_KEYS = frozenset({"perf"})
+_REMOVED_BACKEND_KEYS = frozenset(
+    {
+        "perf",
+        "scheduling",
+        "layered_k_iters",
+        "layered_block_policy",
+        "layered_num_blocks",
+        "layered_target_edges_per_block",
+        "layered_block_seed",
+    }
+)
 
 
 # Upper bound on the float64 copy of a row block made by _decoding_weights.
@@ -158,7 +168,7 @@ class RelayDecoder:
         if removed:
             raise ValueError(
                 f"backend_config keys {removed} were removed: the decoder always runs the "
-                "throughput kernels"
+                "throughput kernels with flood-fill scheduling"
             )
 
         # Min-sum / memory configuration
@@ -215,12 +225,6 @@ class RelayDecoder:
             device = [device]
         fast_max_unconverged_pct = backend_config.get("fast_max_unconverged_pct", None)
         bitpack_output = bool(backend_config.get("bitpack_output", False))
-        scheduling = backend_config.get("scheduling", "flood-fill")
-        layered_k_iters = backend_config.get("layered_k_iters", 0)
-        layered_block_policy = backend_config.get("layered_block_policy", "contiguous")
-        layered_num_blocks = backend_config.get("layered_num_blocks", None)
-        layered_target_edges_per_block = backend_config.get("layered_target_edges_per_block", None)
-        layered_block_seed = backend_config.get("layered_block_seed", 42)
 
         # Algorithm mode: "relay" (default) or "plain"
         algo = backend_config.get("algo", "relay")
@@ -272,12 +276,6 @@ class RelayDecoder:
             explicit_gammas=explicit_gammas,
             gamma_dist_interval_by_error=gamma_dist_interval_by_error,
             fast_max_unconverged_pct=fast_max_unconverged_pct,
-            scheduling=scheduling,
-            layered_k_iters=layered_k_iters,
-            layered_block_policy=layered_block_policy,
-            layered_num_blocks=layered_num_blocks,
-            layered_target_edges_per_block=layered_target_edges_per_block,
-            layered_block_seed=layered_block_seed,
             unconverged_correction=unconverged_correction,
             **process_options,
             v2c_kernel=str(backend_config.get("v2c_kernel", "btile")),
@@ -663,12 +661,6 @@ class ObservableDecoderRunner:
         else:
             H_np = np.asarray(H, dtype=np.uint8)
             S = ((H_np @ errors.T) % 2).astype(np.uint8).T
-
-        # If decoder uses check permutation, apply it to syndromes to match permuted graph
-        # The graph was built with H[check_permutation, :], so syndromes need to be permuted too
-        if self.decoder._dec.check_permutation is not None:
-            perm = self.decoder._dec.check_permutation
-            S = S[:, perm]
 
         # Decode on GPU (multi-GPU handled transparently by decode()).
         # Keep tensor on CPU here. decode() places each GPU's slice directly,

@@ -40,15 +40,13 @@ def test_c2v_btile_block_size_invariant() -> None:
     chk_edges = torch.from_numpy(rng.permutation(E).astype(np.int32)).to(dev)
     active = torch.ones(B, dtype=torch.uint8, device=dev)
     active_idx = torch.from_numpy(np.sort(rng.choice(B, n_active, replace=False))).int().to(dev)
-    dummy = torch.zeros(1, 1, device=dev)
     ref = None
     for block, btile in [(1, 64), (8, 64), (64, 16), (256, 4), (256, 16)]:
         nuT = torch.zeros(E, B, device=dev)
         grid = (C, (n_active + btile - 1) // btile)
         c2v_min_sum_btile_kernel[grid](
             muT, nuT, torch.from_numpy(chk_ptr).to(dev), chk_edges, syn, active_idx, active,
-            B, n_active, C, E, 0.0, 0.0, False, False, 1, block, btile, 0, 0,
-            torch.zeros(E, dtype=torch.int32, device=dev), dummy, 1, False,
+            B, n_active, C, E, 0.0, 0.0, False, False, 1, block, btile,
         )  # fmt: skip
         torch.cuda.synchronize()
         if ref is None:

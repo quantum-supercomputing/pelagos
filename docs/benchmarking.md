@@ -78,9 +78,8 @@ order of `weights`). Refill pays off when shots finish at very different times, 
 batch spends many iterations on a short tail of unconverged shots; when most shots run the
 same number of iterations there is no tail to recover and refill can be slower.
 
-Refill requires throughput mode, `algo="relay"`, one GPU, `pre_iter >= 1`,
-`gamma_draw="broadcast"`, flood-fill scheduling and a constant (or no) normalized min-sum
-alpha, and rejects `fast_max_unconverged_pct`, `recompact_frac > 0` and `overlap_select`.
+Refill requires `algo="relay"`, one GPU, `pre_iter >= 1`, `gamma_draw="broadcast"` and a
+constant (or no) normalized min-sum alpha, and rejects `fast_max_unconverged_pct`, `recompact_frac > 0` and `overlap_select`.
 `decode` rejects `init_posterior`, `init_gamma`, `skip_relay_legs`, `pre_iter_override`,
 `return_last_posterior` and `prior_llr`.
 

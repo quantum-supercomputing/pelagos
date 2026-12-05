@@ -88,8 +88,6 @@ CONSTRUCTOR_REJECTS = [
     ("algo", {"algo": "plain"}),
     ("device", {"device": [0, 0]}),
     ("normalized_min_sum_alpha", {"normalized_min_sum_alpha": 0.0}),
-    ("scheduling", {"scheduling": "layered", "layered_k_iters": 2, "msg_layout": "lane",
-                    "c2v_msg": "full", "tail_max_active": 0, "v2c_kernel": "btile"}),
     ("recompact_frac", {"recompact_frac": 0.5}),
     ("overlap_select", {"overlap_select": True}),
     ("pre_iter", {"pre_iter": 0}),

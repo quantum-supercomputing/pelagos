@@ -115,7 +115,7 @@ class ProcessRelayBPDecoder:
     """Persistent Linux GPU workers with static sharding and shared error output.
 
     Constructor arguments match RelayBPDecoder, plus worker_timeout_s. Advanced
-    per-call decode overrides and layered scheduling are explicitly unsupported.
+    per-call decode overrides are explicitly unsupported.
     No global monkeypatches, shared pool cache, or autotuning policy changes.
     """
 
@@ -138,8 +138,6 @@ class ProcessRelayBPDecoder:
             raise ValueError("device list must be nonempty and unique")
         if any(not isinstance(x, int) or x < 0 for x in self.device_ids):
             raise ValueError("device indices must be nonnegative integers")
-        if ctor["scheduling"] != "flood-fill":
-            raise ValueError("process backend currently supports flood-fill only")
         if not np.isfinite(worker_timeout_s) or worker_timeout_s <= 0:
             raise ValueError("worker_timeout_s must be finite and positive")
         self.num_gpus = len(self.device_ids)
@@ -147,7 +145,6 @@ class ProcessRelayBPDecoder:
         self.num_sets = ctor["num_sets"]
         self.fast_max_unconverged_pct = ctor["fast_max_unconverged_pct"]
         self.bitpack_output = ctor["bitpack_output"]
-        self.check_permutation = None
         self._shape = ctor["H_csr"].shape
         self._timeout = worker_timeout_s
         self._workers = []

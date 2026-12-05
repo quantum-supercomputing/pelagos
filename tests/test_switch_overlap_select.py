@@ -70,7 +70,7 @@ def test_overlap_identical_all_switches() -> None:
 
 
 def test_overlap_validation() -> None:
-    """The overlap with sparse parity or layered scheduling raises ValueError."""
+    """The overlap with sparse parity raises ValueError."""
     from pelagos.decoder import RelayBPDecoder
 
     H, p = _code()
