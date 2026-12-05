@@ -915,6 +915,8 @@ def init_messages_with_priors_EB_kernel(
     dtype_enum: tl.constexpr,  # 0=fp16, 1=fp32, 2=fp64 (compile-time constant)
     BLOCK: tl.constexpr,
     PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
+    S=0,
+    MSG_SLOT: tl.constexpr = False,
 ):
 # fmt: on
     """Initialize messages: nu to zero, mu to prior values (throughput [E,B] layout).
@@ -953,7 +955,13 @@ def init_messages_with_priors_EB_kernel(
         # Compute linear offset in [E,B] layout: e*B + b
         # Note: edge_idx is already validated to be < E by the mask
         # Validation in decoder.py ensures E * B <= INT32_MAX, so int32 arithmetic is safe
-        linear_offs = edge_idx * B + bs
+        ms = B
+        if S > 0:
+            ms = S
+        if MSG_SLOT:
+            linear_offs = edge_idx * ms + b_active_idx
+        else:
+            linear_offs = edge_idx * ms + bs
 
         # Zero nu (check-to-variable messages) for active lanes only
         z = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -1049,6 +1057,109 @@ def unfreeze_finished_lanes_kernel(active, found_count, stop_nconv):  # [B] uint
 
 # fmt: off
 @triton.jit
+def _c2v_tile_stats(mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE: tl.constexpr,
+                    dtype_enum: tl.constexpr):
+    """Merge one [BLOCK_SIZE, BTILE] tile into the running min1/min2/tie-count/parity."""
+    tile_par = tl.sum((mu_tile < 0.0) & mask2d, axis=0).to(tl.int32) & 1
+    neg_parity = neg_parity ^ tile_par
+    a = tl.abs(mu_tile.to(tl.float32)) if dtype_enum == 0 else tl.abs(mu_tile)
+    a = tl.where(mask2d, a, 1e30)
+    min1_t = tl.min(a, axis=0)
+    cnt1_t = tl.sum(a == min1_t[None, :], axis=0).to(tl.int32)
+    pos1 = tl.argmax(-a, axis=0)
+    a2 = tl.where(tl.arange(0, BLOCK_SIZE)[:, None] == pos1[None, :], 1e30, a)
+    min2_t = tl.min(a2, axis=0)
+    better1 = min1_t < min1
+    cnt1 = tl.where(better1, cnt1_t, tl.where(min1_t == min1, cnt1 + cnt1_t, cnt1))
+    min2 = tl.where(
+        better1,
+        tl.minimum(min1, min2_t),
+        tl.where(min1_t == min1, tl.minimum(min2, min2_t), tl.minimum(min2, min1_t)),
+    )
+    min1 = tl.where(better1, min1_t, min1)
+    return min1, min2, cnt1, neg_parity
+
+
+@triton.jit
+def _c2v_mag(x, deg_is_one, alpha, beta, use_alpha: tl.constexpr, use_beta: tl.constexpr):
+    """Outgoing magnitude for selected min value(s) x, as in _c2v_tile_out."""
+    x = tl.where(deg_is_one, 0.0, x)
+    if use_alpha:
+        x = alpha * x
+    if use_beta:
+        x = tl.maximum(x - beta, 0.0)
+    return x
+
+
+@triton.jit
+def _c2v_tile_code(mu_tile, mask2d, min1, cnt1):
+    """Per-edge code of one tile: bit0 = sign negative (not mu >= 0), bit1 = use min2."""
+    a = tl.abs(mu_tile)
+    a_mask = tl.where(mask2d, a, 1e30)
+    is_min1 = a_mask == min1[None, :]
+    use_min2 = (cnt1[None, :] == 1) & is_min1
+    neg = tl.where(mu_tile >= 0.0, 0, 1)
+    return (neg + tl.where(use_min2, 2, 0)).to(tl.uint8)
+
+
+@triton.jit
+def _c2v_store_check(chk_m1, chk_m2, chk_sp, off, mb, min1, min2, par_bit, deg_is_one, alpha,
+                     beta, use_alpha: tl.constexpr, use_beta: tl.constexpr):
+    """Store one check's outgoing magnitudes (min1 / min2 selected) and parity bit per lane."""
+    tl.store(chk_m1 + off, _c2v_mag(min1, deg_is_one, alpha, beta, use_alpha, use_beta), mask=mb)
+    tl.store(chk_m2 + off, _c2v_mag(min2, deg_is_one, alpha, beta, use_alpha, use_beta), mask=mb)
+    tl.store(chk_sp + off, par_bit.to(tl.uint8), mask=mb)
+
+
+@triton.jit
+def _nu_from_code(nuc, chk_m1, chk_m2, chk_sp, edge_chk, e, mk, m, ms, mc, dtype_enum: tl.constexpr):
+    """Rebuild check-to-variable messages [VBLOCK, BTILE] from codes and per-check data."""
+    cidx = tl.load(edge_chk + e, mask=mk, other=0)
+    code = tl.load(nuc + e[:, None] * ms + mc[None, :], mask=m, other=0).to(tl.int32)
+    coff = cidx[:, None] * ms + mc[None, :]
+    m1 = tl.load(chk_m1 + coff, mask=m, other=0.0)
+    m2 = tl.load(chk_m2 + coff, mask=m, other=0.0)
+    spb = tl.load(chk_sp + coff, mask=m, other=0).to(tl.int32)
+    sign_prod = tl.where(spb == 0, 1.0, -1.0)
+    sgn = tl.where((code & 1) == 0, 1.0, -1.0)
+    out_mag = tl.where((code & 2) != 0, m2, m1)
+    nu = (sign_prod * sgn) * out_mag
+    if dtype_enum == 0:
+        nu = nu.to(tl.float16)
+    elif dtype_enum == 2:
+        nu = nu.to(tl.float64)
+    return nu
+
+
+@triton.jit
+def _c2v_tile_out(mu_tile, mask2d, min1, min2, cnt1, sign_prod, deg_is_one, alpha, beta,
+                  use_alpha: tl.constexpr, use_beta: tl.constexpr, dtype_enum: tl.constexpr):
+    """Outgoing check-to-variable messages of one tile, in the storage dtype."""
+    sgn = tl.where(mu_tile >= 0.0, 1.0, -1.0)
+    a = tl.abs(mu_tile)
+    a_mask = tl.where(mask2d, a, 1e30)
+    is_min1 = a_mask == min1[None, :]
+    use_min2 = (cnt1[None, :] == 1) & is_min1
+    out_mag = tl.where(use_min2, min2[None, :], min1[None, :])
+    # Degree-1 checks must send zero.
+    out_mag = tl.where(deg_is_one, 0.0, out_mag)
+    if use_alpha:
+        out_mag = alpha * out_mag
+    if use_beta:
+        out_mag = tl.maximum(out_mag - beta, 0.0)
+    nu_tile = (sign_prod[None, :] * sgn) * out_mag
+    if dtype_enum == 0:
+        nu_new = nu_tile.to(tl.float16)
+    elif dtype_enum == 2:
+        nu_new = nu_tile.to(tl.float64)
+    else:
+        nu_new = nu_tile
+    return nu_new
+
+
+# fmt: on
+# fmt: off
+@triton.jit
 def c2v_min_sum_btile_kernel(
     muT,
     nuT,         # [E,B]
@@ -1074,6 +1185,15 @@ def c2v_min_sum_btile_kernel(
     L,                         # [B,V] - per-lane marginals (only used when use_delta=True)
     V: int,                    # number of variables
     use_delta: tl.constexpr,  # if True, run delta-trick variant
+    S=0,
+    MSG_SLOT: tl.constexpr = False,
+    nuc=0,
+    chk_m1=0,
+    chk_m2=0,
+    chk_sp=0,
+    CODE: tl.constexpr = False,
+    par=0,
+    SPARSE_PAR: tl.constexpr = False,
 ):
 # fmt: on
     """Check-to-variable min-sum over [E,B] layout, vectorized across BTILE batch lanes.
@@ -1107,7 +1227,18 @@ def c2v_min_sum_btile_kernel(
     # Skip frozen lanes via active mask (avoids compaction overhead)
     active_vals = tl.load(active + bs, mask=mpos, other=0)
     mb = mpos & (active_vals != 0)
+    ms = B
+    if S > 0:
+        ms = S
+    if MSG_SLOT:
+        # Masked-out positions get slot 0, so no address leaves the buffer.
+        mc = tl.where(mpos, pos, 0)
+    else:
+        mc = bs
 
+    if SPARSE_PAR:
+        # Cleared here, filled by the v2c kernel of the same iteration.
+        tl.store(par + bs * C + i, tl.zeros((BTILE,), dtype=tl.int32), mask=mb)
     row_start = tl.load(chk_ptr + i)
     row_end = tl.load(chk_ptr + i + 1)
     if row_end <= row_start:
@@ -1125,94 +1256,92 @@ def c2v_min_sum_btile_kernel(
         min2 = tl.full((BTILE,), 1e30, dtype=tl.float32)
     cnt1 = tl.zeros((BTILE,), dtype=tl.int32)
 
-    # PASS 1: compute min1/min2 and parity per batch lane
-    tile = row_start
-    while tile < row_end:
-        offs = tile + tl.arange(0, BLOCK_SIZE)
-        mrow = offs < row_end
-        evec = tl.load(chk_edges + offs, mask=mrow, other=0)  # [BLOCK_SIZE]
-        # Build 2D mask and gather inputs over edges×BTILE
-        mask2d = (mrow[:, None]) & (mb[None, :])
-        if use_delta:
-            v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
-            L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
-            nu_old = tl.load(nuT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0)
-            mu_tile = L_tile - nu_old
-        else:
-            mu_tile = tl.load(
-                muT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0
-            )  # [BLOCK_SIZE, BTILE]
-        # tile parity via xor of tile parity bits
-        tile_par = tl.sum((mu_tile < 0.0) & mask2d, axis=0).to(tl.int32) & 1
-        neg_parity = neg_parity ^ tile_par
-        # For fp16 storage, do reductions in fp32; otherwise stay in storage dtype
-        a = tl.abs(mu_tile.to(tl.float32)) if dtype_enum == 0 else tl.abs(mu_tile)
-        a = tl.where(mask2d, a, 1e30)
-        # min1 over edges and tie count
-        min1_t = tl.min(a, axis=0)
-        cnt1_t = tl.sum(a == min1_t[None, :], axis=0).to(tl.int32)
-        # min2: mask a single occurrence along edge axis
-        pos1 = tl.argmax(-a, axis=0)
-        a2 = tl.where(tl.arange(0, BLOCK_SIZE)[:, None] == pos1[None, :], 1e30, a)
-        min2_t = tl.min(a2, axis=0)
-        # merge with running min1/min2 and counts
-        better1 = min1_t < min1
-        cnt1 = tl.where(better1, cnt1_t, tl.where(min1_t == min1, cnt1 + cnt1_t, cnt1))
-        min2 = tl.where(
-            better1,
-            tl.minimum(min1, min2_t),
-            tl.where(min1_t == min1, tl.minimum(min2, min2_t), tl.minimum(min2, min1_t)),
-        )
-        min1 = tl.where(better1, min1_t, min1)
-        tile += BLOCK_SIZE
-
-    syn = tl.load(syndrome + bs * C + i, mask=mb, other=0).to(tl.int32) & 1
-    par_bit = (neg_parity & 1) ^ syn
-    sign_prod = tl.where(par_bit == 0, 1.0, -1.0)
-
-    # PASS 2: compute and store nu over edges×BTILE
-    tile = row_start
-    while tile < row_end:
-        offs = tile + tl.arange(0, BLOCK_SIZE)
+    if (not use_delta) and (row_end - row_start <= BLOCK_SIZE):
+        # Whole row in one tile: load mu once and reuse it for the output pass.
+        offs = row_start + tl.arange(0, BLOCK_SIZE)
         mrow = offs < row_end
         evec = tl.load(chk_edges + offs, mask=mrow, other=0)
         mask2d = (mrow[:, None]) & (mb[None, :])
-        if use_delta:
-            v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
-            L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
-            nu_old = tl.load(nuT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0)
-            mu_tile = L_tile - nu_old
+        mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+        min1, min2, cnt1, neg_parity = _c2v_tile_stats(
+            mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
+        )
+        syn = tl.load(syndrome + bs * C + i, mask=mb, other=0).to(tl.int32) & 1
+        par_bit = (neg_parity & 1) ^ syn
+        sign_prod = tl.where(par_bit == 0, 1.0, -1.0)
+        if CODE:
+            _c2v_store_check(
+                chk_m1, chk_m2, chk_sp, i * ms + mc, mb, min1, min2, par_bit, deg_is_one,
+                alpha, beta, use_alpha, use_beta,
+            )  # fmt: skip
+            code = _c2v_tile_code(mu_tile, mask2d, min1, cnt1)
+            tl.store(nuc + (evec[:, None]) * ms + mc[None, :], code, mask=mask2d)
         else:
-            mu_tile = tl.load(muT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0)
-            nu_old = tl.load(nuT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0)
-        sgn = tl.where(mu_tile >= 0.0, 1.0, -1.0)
-        # Identify min1 lanes per edge×batch and apply correct tie logic
-        a = tl.abs(mu_tile)
-        a_mask = tl.where(mask2d, a, 1e30)
-        is_min1 = a_mask == min1[None, :]
-        use_min2 = (cnt1[None, :] == 1) & is_min1
-        out_mag = tl.where(use_min2, min2[None, :], min1[None, :])
-        # Degree-1 checks must send zero.
-        out_mag = tl.where(deg_is_one, 0.0, out_mag)
-        if use_alpha:
-            out_mag = alpha * out_mag
-        if use_beta:
-            out_mag = tl.maximum(out_mag - beta, 0.0)
-        nu_tile = (sign_prod[None, :] * sgn) * out_mag
-        # Write updated S (nu) back to nuT
-        if dtype_enum == 0:  # fp16
-            nu_new = nu_tile.to(tl.float16)
-        elif dtype_enum == 2:  # fp64
-            nu_new = nu_tile.to(tl.float64)
-        else:  # fp32 (dtype_enum == 1)
-            nu_new = nu_tile
-        tl.store(nuT + (evec[:, None]) * B + bs[None, :], nu_new, mask=mask2d)
-        # Delta-trick: update L in place for this block (conflict-free layers guarantee no races)
-        if use_delta:
-            delta = nu_new - nu_old
-            new_L = L_tile + delta
-            tl.store(L + (bs[None, :] * V) + v_idx[:, None], new_L, mask=mask2d)
-        tile += BLOCK_SIZE
+            nu_new = _c2v_tile_out(
+                mu_tile, mask2d, min1, min2, cnt1, sign_prod, deg_is_one, alpha, beta,
+                use_alpha, use_beta, dtype_enum,
+            )  # fmt: skip
+            tl.store(nuT + (evec[:, None]) * ms + mc[None, :], nu_new, mask=mask2d)
+    else:
+        # PASS 1: compute min1/min2 and parity per batch lane
+        tile = row_start
+        while tile < row_end:
+            offs = tile + tl.arange(0, BLOCK_SIZE)
+            mrow = offs < row_end
+            evec = tl.load(chk_edges + offs, mask=mrow, other=0)  # [BLOCK_SIZE]
+            mask2d = (mrow[:, None]) & (mb[None, :])
+            if use_delta:
+                v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
+                L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
+                nu_old = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+                mu_tile = L_tile - nu_old
+            else:
+                mu_tile = tl.load(
+                    muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
+                )  # [BLOCK_SIZE, BTILE]
+            min1, min2, cnt1, neg_parity = _c2v_tile_stats(
+                mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
+            )
+            tile += BLOCK_SIZE
+
+        syn = tl.load(syndrome + bs * C + i, mask=mb, other=0).to(tl.int32) & 1
+        par_bit = (neg_parity & 1) ^ syn
+        sign_prod = tl.where(par_bit == 0, 1.0, -1.0)
+
+        if CODE:
+            _c2v_store_check(
+                chk_m1, chk_m2, chk_sp, i * ms + mc, mb, min1, min2, par_bit, deg_is_one,
+                alpha, beta, use_alpha, use_beta,
+            )  # fmt: skip
+        # PASS 2: compute and store nu over edges×BTILE
+        tile = row_start
+        while tile < row_end:
+            offs = tile + tl.arange(0, BLOCK_SIZE)
+            mrow = offs < row_end
+            evec = tl.load(chk_edges + offs, mask=mrow, other=0)
+            mask2d = (mrow[:, None]) & (mb[None, :])
+            if use_delta:
+                v_idx = tl.load(edge_var + evec, mask=mrow, other=0)
+                L_tile = tl.load(L + (bs[None, :] * V) + v_idx[:, None], mask=mask2d, other=0.0)
+                nu_old = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+                mu_tile = L_tile - nu_old
+            else:
+                mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
+            if CODE:
+                code = _c2v_tile_code(mu_tile, mask2d, min1, cnt1)
+                tl.store(nuc + (evec[:, None]) * ms + mc[None, :], code, mask=mask2d)
+            else:
+                nu_new = _c2v_tile_out(
+                    mu_tile, mask2d, min1, min2, cnt1, sign_prod, deg_is_one, alpha, beta,
+                    use_alpha, use_beta, dtype_enum,
+                )  # fmt: skip
+                tl.store(nuT + (evec[:, None]) * ms + mc[None, :], nu_new, mask=mask2d)
+            # Delta-trick: update L in place for this block (conflict-free layers: no races)
+            if use_delta:
+                delta = nu_new - nu_old
+                new_L = L_tile + delta
+                tl.store(L + (bs[None, :] * V) + v_idx[:, None], new_L, mask=mask2d)
+            tile += BLOCK_SIZE
 
 
 # fmt: off
@@ -1245,6 +1374,8 @@ def v2c_and_gamma_btile_kernel(
     block_var_ptr,   # [num_blocks+1] int32 - prefix sum for block_vars (can be None pointer for flood-fill)
     block_idx: int,  # Block index for block-layered (-1 = flood-fill, use all vars)
     PRIOR_BATCHED: tl.constexpr = False,  # if True, log_prior_ratios is [B,V], else [V]
+    S=0,
+    MSG_SLOT: tl.constexpr = False,
 ):
 # fmt: on
     """Variable-to-check + gamma mixing on [E,B] layout, vectorized across BTILE.
@@ -1290,6 +1421,14 @@ def v2c_and_gamma_btile_kernel(
     # Skip frozen lanes via active mask (avoids compaction overhead)
     active_vals = tl.load(active + bs, mask=mpos, other=0)
     mb = mpos & (active_vals != 0)
+    ms = B
+    if S > 0:
+        ms = S
+    if MSG_SLOT:
+        # Masked-out positions get slot 0, so no address leaves the buffer.
+        mc = tl.where(mpos, pos, 0)
+    else:
+        mc = bs
 
     row_start = tl.load(var_ptr + j)
     row_end = tl.load(var_ptr + j + 1)
@@ -1320,7 +1459,7 @@ def v2c_and_gamma_btile_kernel(
         mrow = offs < row_end
         evec = tl.load(var_edges + offs, mask=mrow, other=0)  # [BLOCK_SIZE]
         mask2d = (mrow[:, None]) & (mb[None, :])
-        nu_tile = tl.load(nuT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0)
+        nu_tile = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
         sum_nu += tl.sum(tl.where(mask2d, nu_tile, 0.0), axis=0)
         tile += BLOCK_SIZE
 
@@ -1343,11 +1482,150 @@ def v2c_and_gamma_btile_kernel(
         mrow = offs < row_end
         evec = tl.load(var_edges + offs, mask=mrow, other=0)
         mask2d = (mrow[:, None]) & (mb[None, :])
-        nu_tile = tl.load(nuT + (evec[:, None]) * B + bs[None, :], mask=mask2d, other=0.0)
+        nu_tile = tl.load(nuT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
         # Use lam_mixed (current iteration's mixed belief) to compute mu, matching Rust schedule
         mu_tile = lam_mixed[None, :] + (sum_nu[None, :] - nu_tile)
-        tl.store(muT + (evec[:, None]) * B + bs[None, :], mu_tile, mask=mask2d)
+        tl.store(muT + (evec[:, None]) * ms + mc[None, :], mu_tile, mask=mask2d)
         tile += BLOCK_SIZE
+
+
+@triton.jit
+def v2c_and_gamma_vtile_kernel(
+    nuT,
+    muT,
+    var_ptr,
+    var_edges,
+    lam,
+    log_prior_ratios,
+    gamma,
+    posterior_ratios,
+    hard_dec,
+    active_idx,
+    active,
+    B,
+    B_active,
+    V,
+    E,
+    dtype_enum: tl.constexpr,
+    VBLOCK: tl.constexpr,
+    BTILE: tl.constexpr,
+    WRITE_HARD: tl.constexpr,
+    PRIOR_BATCHED: tl.constexpr = False,
+    S=0,
+    MSG_SLOT: tl.constexpr = False,
+    nuc=0,
+    chk_m1=0,
+    chk_m2=0,
+    chk_sp=0,
+    edge_chk=0,
+    CODE: tl.constexpr = False,
+    par=0,
+    C=0,
+    SPARSE_PAR: tl.constexpr = False,
+):
+    """Variable-to-check + gamma mixing on [E,B] layout, tiled over VBLOCK variables x BTILE lanes.
+
+    Per (variable, lane) the arithmetic and its order are those of v2c_and_gamma_btile_kernel
+    with BLOCK_SIZE=1: incoming messages are added one edge at a time in CSR order. Program
+    (vb, bt) covers variables vb*VBLOCK .. vb*VBLOCK+VBLOCK-1 and active-list positions
+    bt*BTILE .. bt*BTILE+BTILE-1, and loops over edge slots up to the largest degree among its
+    variables. Lanes with active == 0 are not read or written.
+    """
+    vb = tl.program_id(axis=0)
+    bt = tl.program_id(axis=1)
+    j = vb * VBLOCK + tl.arange(0, VBLOCK)
+    mj = j < V
+    pos = bt * BTILE + tl.arange(0, BTILE)
+    mpos = pos < B_active
+    bs = tl.load(active_idx + pos, mask=mpos, other=0)
+    active_vals = tl.load(active + bs, mask=mpos, other=0)
+    mb = mpos & (active_vals != 0)
+    ms = B
+    if S > 0:
+        ms = S
+    if MSG_SLOT:
+        # Masked-out positions get slot 0, so no address leaves the buffer.
+        mc = tl.where(mpos, pos, 0)
+    else:
+        mc = bs
+    m2 = mj[:, None] & mb[None, :]
+
+    row_start = tl.load(var_ptr + j, mask=mj, other=0)
+    row_end = tl.load(var_ptr + j + 1, mask=mj, other=0)
+    deg = row_end - row_start
+    max_deg = tl.max(deg, axis=0)
+
+    bv = bs[None, :] * V + j[:, None]
+    posterior_prev = tl.load(posterior_ratios + bv, mask=m2, other=0.0)
+    g = tl.load(gamma + bv, mask=m2, other=0.0)
+    if PRIOR_BATCHED:
+        log_prior = tl.load(log_prior_ratios + bv, mask=m2, other=0.0)
+    else:
+        log_prior = tl.load(log_prior_ratios + j, mask=mj, other=0.0)[:, None]
+    lam_mixed = (1.0 - g) * log_prior + g * posterior_prev
+
+    if dtype_enum == 2:
+        sum_nu = tl.zeros((VBLOCK, BTILE), dtype=tl.float64)
+    else:
+        sum_nu = tl.zeros((VBLOCK, BTILE), dtype=tl.float32)
+    k = 0
+    while k < max_deg:
+        mk = mj & (k < deg)
+        e = tl.load(var_edges + row_start + k, mask=mk, other=0)
+        m = mk[:, None] & mb[None, :]
+        if CODE:
+            nu = _nu_from_code(nuc, chk_m1, chk_m2, chk_sp, edge_chk, e, mk, m, ms, mc, dtype_enum)
+        else:
+            nu = tl.load(nuT + e[:, None] * ms + mc[None, :], mask=m, other=0.0)
+        sum_nu += tl.where(m, nu, 0.0).to(sum_nu.dtype)
+        k += 1
+
+    posterior = lam_mixed + sum_nu
+    tl.store(posterior_ratios + bv, posterior, mask=m2)
+    if WRITE_HARD:
+        tl.store(hard_dec + bv, (posterior <= 0.0).to(tl.uint8), mask=m2)
+    tl.store(lam + bv, lam_mixed, mask=m2)
+
+    k = 0
+    while k < max_deg:
+        mk = mj & (k < deg)
+        e = tl.load(var_edges + row_start + k, mask=mk, other=0)
+        m = mk[:, None] & mb[None, :]
+        if CODE:
+            nu = _nu_from_code(nuc, chk_m1, chk_m2, chk_sp, edge_chk, e, mk, m, ms, mc, dtype_enum)
+        else:
+            nu = tl.load(nuT + e[:, None] * ms + mc[None, :], mask=m, other=0.0)
+        mu = lam_mixed + (sum_nu - nu)
+        tl.store(muT + e[:, None] * ms + mc[None, :], mu, mask=m)
+        if SPARSE_PAR:
+            # Each variable with hard decision 1 flips the parity of its checks.
+            cidx = tl.load(edge_chk + e, mask=mk, other=0)
+            one = tl.full((VBLOCK, BTILE), 1, dtype=tl.int32)
+            tl.atomic_xor(
+                par + bs[None, :] * C + cidx[:, None], one, mask=m & (posterior <= 0.0)
+            )
+        k += 1
+
+
+@triton.jit
+def check_ok_from_par_kernel(
+    par,          # [B,C] int32 - parity of the hard decision per check
+    syndrome,     # [B,C] uint8
+    check_ok,     # [B,C] uint8 (out)
+    active_idx,   # [B_active] int32
+    active,       # [B] uint8
+    C,
+    BLOCK: tl.constexpr,
+):
+    """check_ok = (parity == syndrome bit) for lanes of the active list that are still active."""
+    b = tl.load(active_idx + tl.program_id(axis=0))
+    if tl.load(active + b) == 0:
+        return
+    c = tl.program_id(axis=1) * BLOCK + tl.arange(0, BLOCK)
+    m = c < C
+    p = tl.load(par + b * C + c, mask=m, other=0) & 1
+    syn = tl.load(syndrome + b * C + c, mask=m, other=0).to(tl.int32) & 1
+    tl.store(check_ok + b * C + c, (p == syn).to(tl.uint8), mask=m)
 
 
 # fmt: off

@@ -18,6 +18,7 @@ The implementation closely follows the Rust reference implementation in crates/r
 providing GPU acceleration while maintaining algorithmic fidelity.
 """
 
+import contextlib
 import math
 
 import torch
@@ -40,6 +41,8 @@ from .kernels import (
     init_messages_with_priors_EB_kernel,
     c2v_min_sum_btile_kernel,
     v2c_and_gamma_btile_kernel,
+    v2c_and_gamma_vtile_kernel,
+    check_ok_from_par_kernel,
     post_from_L_kernel,
     reduce_all_ge_kernel,
     freeze_finished_lanes_kernel,
@@ -68,6 +71,8 @@ from .autotune import (
     build_init_messages_configs,
     build_c2v_btile_configs,
     build_v2c_btile_configs,
+    build_v2c_vtile_configs,
+    build_c2v_tail_configs,
     build_check_select_configs,
     build_c2v_grid_stride_configs,
 )
@@ -304,6 +309,14 @@ class RelayBPDecoder:
         ] = None,  # Target edges per block (default: 200000)
         layered_block_seed: int = 42,  # Random seed for "permute" policy
         unconverged_correction: str = "first_leg",
+        v2c_kernel: str = "btile",
+        tail_max_active: int = 0,
+        done_check_interval: int = 1,
+        msg_layout: str = "lane",
+        c2v_msg: str = "full",
+        recompact_frac: float = 0.0,
+        parity: str = "gather",
+        overlap_select: bool = False,
     ):
         """Initialize Relay-BP decoder.
 
@@ -356,9 +369,106 @@ class RelayBPDecoder:
                 "last_leg" returns the hard decision at the end of the last leg that ran,
                 including a leg after which fast_max_unconverged_pct stops the decode.
 
+            v2c_kernel: Variable-to-check kernel in throughput mode with flood-fill scheduling.
+                "btile" (default) runs one variable per program; "vtile" runs VBLOCK variables
+                per program. Both give bitwise equal results.
+            tail_max_active: When > 0 (throughput mode), the c2v kernel and the "vtile" v2c
+                kernel are tuned a second time for this many active lanes, and those configs are
+                used for launches with at most this many active lanes. Results are bitwise
+                equal to tail_max_active=0.
+            done_check_interval: In throughput mode, the host reads the all-lanes-done flag
+                after every done_check_interval-th iteration of a leg and after its last
+                iteration. Iterations after all lanes are done leave every lane unchanged, so
+                results are bitwise equal for every value >= 1.
+            msg_layout: Column of a lane's messages in the [E, *] message buffers (throughput
+                mode, flood-fill). "lane" (default) uses the lane index with row stride B.
+                "slot" uses the lane's position in the leg's active list with row stride
+                min(B, B_active rounded up to 16). Both give bitwise equal results.
+            c2v_msg: Storage of check-to-variable messages (throughput mode, flood-fill, with
+                v2c_kernel="vtile"). "full" (default) stores each message. "code" stores one
+                byte per edge (sign and min1/min2 choice) plus the two outgoing magnitudes and
+                the parity bit per check; the v2c kernel rebuilds each message from them.
+                Both give bitwise equal results.
+            recompact_frac: In throughput mode, when > 0, at each host read of the all-done flag
+                (see done_check_interval) the active-lane list of the current leg is rebuilt if
+                at most recompact_frac of its lanes are still active; with msg_layout="slot" the
+                variable-to-check messages move to the new slots. Results are bitwise equal
+                for every value in [0, 1).
+            parity: How the per-iteration parity check is computed (throughput mode,
+                flood-fill, v2c_kernel="vtile"). "gather" (default) sums each check's hard
+                decisions. "sparse" clears a [B, C] parity buffer in c2v and flips it in v2c
+                for every variable with hard decision 1. Both give bitwise equal results.
+            overlap_select: In throughput mode with flood-fill scheduling, run each
+                iteration's parity, select and freeze kernels on a second CUDA stream, and
+                launch the next iteration's c2v kernel before they finish (except before a
+                host read of the all-done flag). v2c waits for the previous freeze. Results
+                are bitwise equal to overlap_select=False.
+
         Raises:
-            ValueError: If unconverged_correction is not one of UNCONVERGED_CORRECTIONS.
+            ValueError: If unconverged_correction is not one of UNCONVERGED_CORRECTIONS, or
+                v2c_kernel is not "btile" or "vtile", tail_max_active < 0, or
+                done_check_interval < 1, or msg_layout is not "lane" or "slot", or is "slot"
+                with layered scheduling or perf="default", or c2v_msg is not "full" or
+                "code", or is "code" without v2c_kernel="vtile" or with layered scheduling.
         """
+        if c2v_msg not in ("full", "code"):
+            raise ValueError(f"c2v_msg must be 'full' or 'code' (got {c2v_msg!r})")
+        if c2v_msg == "code" and (
+            v2c_kernel != "vtile"
+            or scheduling != "flood-fill"
+            or (perf or "throughput") != "throughput"
+        ):
+            raise ValueError(
+                "c2v_msg='code' requires v2c_kernel='vtile', perf='throughput' and flood-fill"
+            )
+        self._c2v_code = c2v_msg == "code"
+        if not 0.0 <= float(recompact_frac) < 1.0:
+            raise ValueError(f"recompact_frac must be in [0, 1) (got {recompact_frac})")
+        self._recompact_frac = float(recompact_frac)
+        if parity not in ("gather", "sparse"):
+            raise ValueError(f"parity must be 'gather' or 'sparse' (got {parity!r})")
+        if parity == "sparse" and (
+            v2c_kernel != "vtile"
+            or scheduling != "flood-fill"
+            or (perf or "throughput") != "throughput"
+        ):
+            raise ValueError(
+                "parity='sparse' requires v2c_kernel='vtile', perf='throughput' and flood-fill"
+            )
+        self._sparse_par = parity == "sparse"
+        if overlap_select and (
+            parity == "sparse"
+            or scheduling != "flood-fill"
+            or (perf or "throughput") != "throughput"
+        ):
+            raise ValueError(
+                "overlap_select requires perf='throughput', flood-fill and parity='gather'"
+            )
+        self._overlap = bool(overlap_select)
+        self._side_streams: Dict[int, Any] = {}
+        self._ev_v2c: Dict[int, Any] = {}
+        self._ev_sel: Dict[int, Any] = {}
+        self._sel_pending = False
+        if msg_layout not in ("lane", "slot"):
+            raise ValueError(f"msg_layout must be 'lane' or 'slot' (got {msg_layout!r})")
+        if msg_layout == "slot" and (
+            scheduling != "flood-fill" or (perf or "throughput") != "throughput"
+        ):
+            raise ValueError(
+                "msg_layout='slot' requires perf='throughput' and flood-fill scheduling"
+            )
+        self._msg_slot = msg_layout == "slot"
+        if int(done_check_interval) < 1:
+            raise ValueError(f"done_check_interval must be >= 1 (got {done_check_interval})")
+        self._done_check_interval = int(done_check_interval)
+        if int(tail_max_active) < 0:
+            raise ValueError(f"tail_max_active must be >= 0 (got {tail_max_active})")
+        self._tail_max_active = int(tail_max_active)
+        self._rc_c2v_tail: Optional[Tuple[int, int, int, int]] = None
+        self._rc_v2c_vt_tail: Optional[Tuple[int, int, int, int]] = None
+        if v2c_kernel not in ("btile", "vtile"):
+            raise ValueError(f"v2c_kernel must be 'btile' or 'vtile' (got {v2c_kernel!r})")
+        self._v2c_kernel = v2c_kernel
         if unconverged_correction not in UNCONVERGED_CORRECTIONS:
             raise ValueError(
                 f"unconverged_correction must be one of {UNCONVERGED_CORRECTIONS} "
@@ -1034,6 +1144,10 @@ class RelayBPDecoder:
             "dtype": self.dtype_str,
             "sparsity_hash": graph.sparsity_hash,
         }
+        if self._msg_slot:
+            c2v_key["msg_layout"] = "slot"
+        if self._c2v_code:
+            c2v_key["c2v_msg"] = "code"
         dummy_L = self._dummy_L_per_gpu.get(gpu_idx)
         if dummy_L is None:
             dummy_L = torch.zeros(1, 1, dtype=self.dtype, device=device_str)
@@ -1061,6 +1175,9 @@ class RelayBPDecoder:
             meta_base=dict(
                 B=B,
                 B_active=B_active,
+                S=self._msg_stride(B, B_active),
+                MSG_SLOT=self._msg_slot,
+                **self._code_kwargs(tensors, graph, with_edge_chk=False),
                 C=self.C,
                 E=self.E,
                 alpha=alpha,
@@ -1121,6 +1238,8 @@ class RelayBPDecoder:
             meta_base=dict(
                 B=B,
                 B_active=B_active,
+                S=self._msg_stride(B, B_active),
+                MSG_SLOT=self._msg_slot,
                 V=self.V,
                 E=self.E,
                 WRITE_HARD=True,
@@ -1140,6 +1259,59 @@ class RelayBPDecoder:
         self._rc_v2c_block = V2C_BTILE_BLOCK_SIZE
         self._rc_v2c_warps = int(saved.get("num_warps", 0))
         self._rc_v2c_stages = int(saved.get("num_stages", 0))
+
+        if self._v2c_kernel == "vtile":
+            vt_key = {k: v for k, v in v2c_key.items() if k != "BLOCK_SIZE"}
+            if self._msg_slot:
+                vt_key["msg_layout"] = "slot"
+            if self._c2v_code:
+                vt_key["c2v_msg"] = "code"
+
+            def _v2c_vt_grid_fn(cfg):
+                vb = int(cfg["VBLOCK"])
+                bt = int(cfg["BTILE"])
+                return ((self.V + vb - 1) // vb, (B_active + bt - 1) // bt)
+
+            vt = self._get_tuned_meta(
+                kernel_name="v2c_and_gamma_vtile_kernel",
+                problem_key=vt_key,
+                build_cfgs_fn=build_v2c_vtile_configs,
+                kernel=v2c_and_gamma_vtile_kernel,
+                grid=(self.V, 1),
+                args=(
+                    tensors["nuT"],
+                    tensors["muT"],
+                    graph.var_ptr,
+                    graph.var_edges,
+                    tensors["lambda_"],
+                    log_prior_ratios,
+                    tensors["gamma"],
+                    tensors["posterior_ratios"],
+                    tensors["hard_dec"],
+                    active_idx,
+                    tensors["active"],
+                ),
+                meta_base=dict(
+                    B=B,
+                    B_active=B_active,
+                    S=self._msg_stride(B, B_active),
+                    MSG_SLOT=self._msg_slot,
+                    **self._code_kwargs(tensors, graph, with_edge_chk=True),
+                    V=self.V,
+                    E=self.E,
+                    WRITE_HARD=True,
+                    dtype_enum=self._dtype_enum,
+                ),
+                number=20,
+                grid_fn=_v2c_vt_grid_fn,
+                log_name=f"v2c_and_gamma_vtile_kernel[gpu={gpu_idx}]",
+            )
+            self._rc_v2c_vt = (
+                int(vt["VBLOCK"]),
+                int(vt["BTILE"]),
+                int(vt.get("num_warps", 1)),
+                int(vt.get("num_stages", 1)),
+            )
 
         # --- Parity (shared by compact_with_zero and compact kernels) ---
         parity_key = {
@@ -1220,6 +1392,223 @@ class RelayBPDecoder:
         self._rc_select_block_c = int(saved.get("BLOCK_C", 256))
         self._rc_select_block_v = int(saved.get("BLOCK_V", 128))
         self._rc_select_warps = int(saved.get("num_warps", 1))
+
+        self._resolve_tail_configs(
+            B, B_active, active_idx, tensors, graph, gpu_idx, dummy_L, alpha, beta, use_alpha,
+            use_beta, log_prior_ratios, c2v_key,
+        )  # fmt: skip
+
+    def _alpha_for(self, t: int) -> float:
+        """Normalized min-sum alpha for iteration t of a phase (Rust schedule)."""
+        if self.normalized_min_sum_alpha is None:
+            return 1.0
+        a = float(self.normalized_min_sum_alpha)
+        if a == 0.0:
+            s = float(self.alpha_iteration_scaling_factor or 1.0)
+            return 1.0 - (2.0 ** (-((t + 1) / s)))
+        if a < 0.0:
+            return 1.0
+        return a
+
+    def _wait_select(self) -> None:
+        """Make the current stream wait for the last parity/select/freeze on the side stream."""
+        if self._sel_pending:
+            dev = torch.cuda.current_device()
+            torch.cuda.current_stream().wait_event(self._ev_sel[dev])
+            self._sel_pending = False
+
+    def _maybe_recompact(
+        self, tensors: Dict, B: int, active_idx: torch.Tensor, B_active: int
+    ) -> Tuple[torch.Tensor, int]:
+        """Rebuild the leg's active-lane list when few of its lanes are still active.
+
+        Keeps the lane order. With slot layout, moves each kept lane's variable-to-check
+        messages from its old slot to its new slot.
+
+        Returns:
+            The active-lane list and its length (unchanged when no rebuild happens).
+        """
+        if self._recompact_frac <= 0.0 or B_active <= 1:
+            return active_idx, B_active
+        keep = tensors["active"].index_select(0, active_idx.long()) != 0
+        n = int(keep.sum().item())
+        if n == 0 or n > self._recompact_frac * B_active:
+            return active_idx, B_active
+        old_pos = torch.nonzero(keep).squeeze(1)
+        new_idx = active_idx.index_select(0, old_pos).contiguous()
+        if self._msg_slot:
+            s_old = self._msg_stride(B, B_active)
+            s_new = self._msg_stride(B, n)
+            flat = tensors["muT"].view(-1)
+            moved = flat[: self.E * s_old].view(self.E, s_old).index_select(1, old_pos)
+            flat[: self.E * s_new].view(self.E, s_new)[:, :n].copy_(moved)
+        return new_idx, n
+
+    def _code_kwargs(self, tensors: Dict, graph: "CSRGraph", with_edge_chk: bool) -> Dict:
+        """Extra kernel arguments for c2v_msg="code" and parity="sparse" ({} when both off).
+
+        with_edge_chk is True for the v2c kernel and False for the c2v kernel.
+        """
+        kw: Dict[str, Any] = {}
+        if self._sparse_par:
+            kw.update(par=tensors["par"], SPARSE_PAR=True)
+            if with_edge_chk:
+                kw.update(edge_chk=graph.edge_chk, C=self.C)
+        if not self._c2v_code:
+            return kw
+        kw |= {
+            "nuc": tensors["nuc"],
+            "chk_m1": tensors["chk_m1"],
+            "chk_m2": tensors["chk_m2"],
+            "chk_sp": tensors["chk_sp"],
+            "CODE": True,
+        }
+        if with_edge_chk:
+            kw["edge_chk"] = graph.edge_chk
+        return kw
+
+    def _msg_stride(self, B: int, B_active: int) -> int:
+        """Row stride of the [E, *] message buffers for a leg with B_active active lanes."""
+        if not self._msg_slot:
+            return B
+        return min(B, (B_active + 15) // 16 * 16)
+
+    def _resolve_tail_configs(
+        self,
+        B: int,
+        B_active: int,
+        active_idx: torch.Tensor,
+        tensors: Dict,
+        graph: "CSRGraph",
+        gpu_idx: int,
+        dummy_L: torch.Tensor,
+        alpha: float,
+        beta: float,
+        use_alpha: bool,
+        use_beta: bool,
+        log_prior_ratios: torch.Tensor,
+        c2v_key: Dict[str, Any],
+    ) -> None:
+        """Tune the c2v and vtile-v2c configs used when at most tail_max_active lanes are active.
+
+        The tail c2v config keeps the main config's BLOCK_SIZE, so every check row is split
+        into the same tiles. Clears the tail configs, and tunes none, when tail_max_active is 0
+        or not smaller than B_active.
+        """
+        self._rc_c2v_tail = None
+        self._rc_v2c_vt_tail = None
+        T = self._tail_max_active
+        if T <= 0 or T >= B_active:
+            return
+        tail_idx = active_idx[:T]
+
+        def _c2v_tail_grid(cfg):
+            bt = int(cfg["BTILE"])
+            return (self.C, (T + bt - 1) // bt)
+
+        c2v = self._get_tuned_meta(
+            kernel_name="c2v_min_sum_btile_kernel",
+            problem_key={**c2v_key, "tail": T, "tail_block": self._rc_c2v_block},
+            build_cfgs_fn=lambda: build_c2v_tail_configs(block_size=self._rc_c2v_block),
+            kernel=c2v_min_sum_btile_kernel,
+            grid=(self.C, 1),
+            args=(
+                tensors["muT"],
+                tensors["nuT"],
+                graph.chk_ptr,
+                graph.chk_edges,
+                tensors["syndrome"],
+                tail_idx,
+                tensors["active"],
+            ),
+            meta_base=dict(
+                B=B,
+                B_active=T,
+                S=self._msg_stride(B, T),
+                MSG_SLOT=self._msg_slot,
+                **self._code_kwargs(tensors, graph, with_edge_chk=False),
+                C=self.C,
+                E=self.E,
+                alpha=alpha,
+                beta=beta,
+                use_alpha=use_alpha,
+                use_beta=use_beta,
+                dtype_enum=self._dtype_enum,
+                chk_start=0,
+                chk_end=0,
+                edge_var=graph.edge_var,
+                L=dummy_L,
+                V=self.V,
+                use_delta=False,
+            ),
+            number=20,
+            grid_fn=_c2v_tail_grid,
+            log_name=f"c2v_min_sum_btile_kernel[tail,gpu={gpu_idx}]",
+        )
+        self._rc_c2v_tail = (
+            int(c2v["BLOCK_SIZE"]),
+            int(c2v["BTILE"]),
+            int(c2v.get("num_warps", 1)),
+            int(c2v.get("num_stages", 1)),
+        )
+        if self._v2c_kernel != "vtile":
+            return
+
+        def _v2c_tail_grid(cfg):
+            vb = int(cfg["VBLOCK"])
+            bt = int(cfg["BTILE"])
+            return ((self.V + vb - 1) // vb, (T + bt - 1) // bt)
+
+        vt = self._get_tuned_meta(
+            kernel_name="v2c_and_gamma_vtile_kernel",
+            problem_key={
+                "B": B,
+                "V": self.V,
+                "E": self.E,
+                "dtype": self.dtype_str,
+                "WRITE_HARD": True,
+                "sparsity_hash": graph.sparsity_hash,
+                "tail": T,
+                **({"msg_layout": "slot"} if self._msg_slot else {}),
+                **({"c2v_msg": "code"} if self._c2v_code else {}),
+            },
+            build_cfgs_fn=build_v2c_vtile_configs,
+            kernel=v2c_and_gamma_vtile_kernel,
+            grid=(self.V, 1),
+            args=(
+                tensors["nuT"],
+                tensors["muT"],
+                graph.var_ptr,
+                graph.var_edges,
+                tensors["lambda_"],
+                log_prior_ratios,
+                tensors["gamma"],
+                tensors["posterior_ratios"],
+                tensors["hard_dec"],
+                tail_idx,
+                tensors["active"],
+            ),
+            meta_base=dict(
+                B=B,
+                B_active=T,
+                S=self._msg_stride(B, T),
+                MSG_SLOT=self._msg_slot,
+                **self._code_kwargs(tensors, graph, with_edge_chk=True),
+                V=self.V,
+                E=self.E,
+                WRITE_HARD=True,
+                dtype_enum=self._dtype_enum,
+            ),
+            number=20,
+            grid_fn=_v2c_tail_grid,
+            log_name=f"v2c_and_gamma_vtile_kernel[tail,gpu={gpu_idx}]",
+        )
+        self._rc_v2c_vt_tail = (
+            int(vt["VBLOCK"]),
+            int(vt["BTILE"]),
+            int(vt.get("num_warps", 1)),
+            int(vt.get("num_stages", 1)),
+        )
 
     def _resolve_default_configs(
         self,
@@ -1527,6 +1916,14 @@ class RelayBPDecoder:
         if self.cfg.perf == "throughput":
             tensors["muT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
             tensors["nuT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
+            if self._sparse_par:
+                tensors["par"] = torch.zeros(B, self.C, dtype=torch.int32, device=device_str)
+            if self._c2v_code:
+                acc = torch.float64 if self.dtype == torch.float64 else torch.float32
+                tensors["nuc"] = torch.zeros(self.E, B, dtype=torch.uint8, device=device_str)
+                tensors["chk_m1"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
+                tensors["chk_m2"] = torch.zeros(self.C, B, dtype=acc, device=device_str)
+                tensors["chk_sp"] = torch.zeros(self.C, B, dtype=torch.uint8, device=device_str)
             # Optional L tensor for delta-trick layered scheduling (only used when self._use_delta_trick)
             if self._use_delta_trick:
                 tensors["L"] = torch.zeros(B, self.V, dtype=self.dtype, device=device_str)
@@ -1714,6 +2111,13 @@ class RelayBPDecoder:
 
         # Use pre-resolved config (resolved once in _resolve_configs)
         btile = self._rc_c2v_btile
+        c2v_block, c2v_warps, c2v_stages = (
+            self._rc_c2v_block,
+            self._rc_c2v_warps,
+            self._rc_c2v_stages,
+        )
+        if self._rc_c2v_tail is not None and B_active <= self._tail_max_active:
+            c2v_block, btile, c2v_warps, c2v_stages = self._rc_c2v_tail
         grid_dim1 = (B_active + btile - 1) // btile
         grid_dim0 = (chk_end - chk_start) if chk_end > 0 else self.C
         grid = (grid_dim0, grid_dim1)
@@ -1744,7 +2148,7 @@ class RelayBPDecoder:
             use_alpha,
             use_beta,
             self._dtype_enum,
-            self._rc_c2v_block,
+            c2v_block,
             btile,
             chk_start,
             chk_end,
@@ -1752,8 +2156,11 @@ class RelayBPDecoder:
             L_tensor,
             self.V,
             use_delta,
-            num_warps=self._rc_c2v_warps,
-            num_stages=self._rc_c2v_stages,
+            S=self._msg_stride(B, B_active),
+            MSG_SLOT=self._msg_slot,
+            **self._code_kwargs(tensors, graph, with_edge_chk=False),
+            num_warps=c2v_warps,
+            num_stages=c2v_stages,
         )
 
     def _launch_c2v_kernel(self, tensors: Dict, B: int, graph: "CSRGraph" = None, gpu_idx: int = 0):
@@ -1959,6 +2366,8 @@ class RelayBPDecoder:
                 dtype_enum=dtype_enum,
                 BLOCK=1024,
                 PRIOR_BATCHED=prior_batched,
+                S=self._msg_stride(B, B_active),
+                MSG_SLOT=self._msg_slot,
                 num_warps=num_warps,
                 num_stages=1,
             )
@@ -2093,6 +2502,39 @@ class RelayBPDecoder:
             block_var_ptr_actual = graph.var_ptr[:2]
             block_idx_actual = -1
 
+        if self._v2c_kernel == "vtile" and block_idx_actual < 0:
+            vb, vbt, vwarps, vstages = self._rc_v2c_vt
+            if self._rc_v2c_vt_tail is not None and B_active <= self._tail_max_active:
+                vb, vbt, vwarps, vstages = self._rc_v2c_vt_tail
+            v2c_and_gamma_vtile_kernel[((self.V + vb - 1) // vb, (B_active + vbt - 1) // vbt)](
+                tensors["nuT"],
+                tensors["muT"],
+                graph.var_ptr,
+                graph.var_edges,
+                tensors["lambda_"],
+                log_prior_ratios,
+                tensors["gamma"],
+                tensors["posterior_ratios"],
+                tensors["hard_dec"],
+                active_idx,
+                tensors["active"],
+                B=B,
+                B_active=B_active,
+                V=self.V,
+                E=self.E,
+                dtype_enum=self._dtype_enum,
+                VBLOCK=vb,
+                BTILE=vbt,
+                WRITE_HARD=write_hard,
+                PRIOR_BATCHED=prior_batched,
+                S=self._msg_stride(B, B_active),
+                MSG_SLOT=self._msg_slot,
+                **self._code_kwargs(tensors, graph, with_edge_chk=True),
+                num_warps=vwarps,
+                num_stages=vstages,
+            )
+            return
+
         v2c_and_gamma_btile_kernel[grid](
             tensors["nuT"],
             tensors["muT"],
@@ -2117,6 +2559,8 @@ class RelayBPDecoder:
             block_var_ptr=block_var_ptr_actual,
             block_idx=block_idx_actual,
             PRIOR_BATCHED=prior_batched,
+            S=self._msg_stride(B, B_active),
+            MSG_SLOT=self._msg_slot,
             num_warps=self._rc_v2c_warps,
             num_stages=self._rc_v2c_stages,
         )
@@ -2271,7 +2715,20 @@ class RelayBPDecoder:
         if B_active is not None and B_active == 0:
             return
         # Launch the right parity kernel
-        if self.cfg.perf == "throughput" or force_hard:
+        if self._sparse_par and self.cfg.perf == "throughput":
+            if active_idx is None:
+                active_idx = torch.arange(B, device=tensors["par"].device, dtype=torch.int32)
+                B_active = B
+            check_ok_from_par_kernel[(B_active, (self.C + 255) // 256)](
+                tensors["par"],
+                tensors["syndrome"],
+                tensors["check_ok"],
+                active_idx,
+                tensors["active"],
+                self.C,
+                BLOCK=256,
+            )
+        elif self.cfg.perf == "throughput" or force_hard:
             if (
                 self.cfg.perf == "throughput"
                 and B_active is not None
@@ -2622,6 +3079,8 @@ class RelayBPDecoder:
         skip_all_done_sync: bool = False,
         prior_batched: bool = False,
         wj_override: Optional[torch.Tensor] = None,
+        c2v_pre_launched: bool = False,
+        prelaunch_next_c2v: bool = False,
     ) -> Tuple[torch.Tensor, int, bool]:
         """Run a single BP iteration (shared between pre-iter and relay legs).
 
@@ -2647,17 +3106,7 @@ class RelayBPDecoder:
         local_B_active = B_active
 
         # Compute Rust-like alpha schedule
-        if self.normalized_min_sum_alpha is None:
-            self._alpha_current = 1.0
-        else:
-            a = float(self.normalized_min_sum_alpha)
-            if a == 0.0:
-                s = float(self.alpha_iteration_scaling_factor or 1.0)
-                self._alpha_current = 1.0 - (2.0 ** (-((t + 1) / s)))
-            elif a < 0.0:
-                self._alpha_current = 1.0
-            else:
-                self._alpha_current = a
+        self._alpha_current = self._alpha_for(t)
 
         # Build active lane compaction for efficiency (only for non-throughput mode)
         # In throughput mode we keep the caller-provided active index set.
@@ -2793,14 +3242,16 @@ class RelayBPDecoder:
                             )
                 else:
                     # Flood-fill scheduling: process all checks then all vars
-                    self._launch_c2v_btile(
-                        tensors,
-                        B,
-                        local_active_idx,
-                        local_B_active,
-                        graph=graph,
-                        gpu_idx=gpu_idx,
-                    )
+                    if not c2v_pre_launched:
+                        self._launch_c2v_btile(
+                            tensors,
+                            B,
+                            local_active_idx,
+                            local_B_active,
+                            graph=graph,
+                            gpu_idx=gpu_idx,
+                        )
+                    self._wait_select()
                     self._launch_v2c_btile(
                         tensors,
                         B,
@@ -2830,35 +3281,55 @@ class RelayBPDecoder:
         # Check parity and select solutions every iteration
         # Use compacted indices in non-throughput mode; in throughput mode we
         # pass through the caller-provided active index set.
-        self._check_parity_and_select(
-            tensors,
-            B,
-            compact_active_idx,
-            compact_B_active,
-            force_hard=force_hard,
-            graph=graph,
-            gpu_idx=gpu_idx,
-            prior_batched=prior_batched,
-            wj_override=wj_override,
-        )
-        # Device-side freeze + iter_counter increment + all-done reduction (fused)
-        freeze_finished_lanes_kernel[(B,)](
-            tensors["best_errors"],
-            tensors["hard_dec"],
-            tensors["gamma"],
-            tensors["active"],
-            tensors["found_count"],
-            tensors["first_iter"],
-            tensors["iter_counter"],
-            tensors["sought_solutions"],
-            self.stop_nconv,
-            in_leg_python,
-            True,  # count_iteration
-            self.V,
-            tensors["all_done_flag"],
-            tensors["arrival_counter"],
-            B,
-        )
+        side = None
+        if self._overlap and self.cfg.perf == "throughput":
+            dev = torch.cuda.current_device()
+            if dev not in self._side_streams:
+                self._side_streams[dev] = torch.cuda.Stream(device=dev)
+                self._ev_v2c[dev] = torch.cuda.Event()
+                self._ev_sel[dev] = torch.cuda.Event()
+            side = self._side_streams[dev]
+            self._ev_v2c[dev].record(torch.cuda.current_stream())
+            side.wait_event(self._ev_v2c[dev])
+        with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+            self._check_parity_and_select(
+                tensors,
+                B,
+                compact_active_idx,
+                compact_B_active,
+                force_hard=force_hard,
+                graph=graph,
+                gpu_idx=gpu_idx,
+                prior_batched=prior_batched,
+                wj_override=wj_override,
+            )
+            # Device-side freeze + iter_counter increment + all-done reduction (fused)
+            freeze_finished_lanes_kernel[(B,)](
+                tensors["best_errors"],
+                tensors["hard_dec"],
+                tensors["gamma"],
+                tensors["active"],
+                tensors["found_count"],
+                tensors["first_iter"],
+                tensors["iter_counter"],
+                tensors["sought_solutions"],
+                self.stop_nconv,
+                in_leg_python,
+                True,  # count_iteration
+                self.V,
+                tensors["all_done_flag"],
+                tensors["arrival_counter"],
+                B,
+            )
+        if side is not None:
+            self._ev_sel[dev].record(side)
+            self._sel_pending = True
+            if prelaunch_next_c2v:
+                # The next iteration's c2v only needs this iteration's v2c output.
+                self._alpha_current = self._alpha_for(t + 1)
+                self._launch_c2v_btile(
+                    tensors, B, local_active_idx, local_B_active, graph=graph, gpu_idx=gpu_idx
+                )
         # Active compaction eliminated: btile kernels use active[] mask directly to skip
         # frozen lanes, avoiding count_active_blocks + compare + .item() sync overhead.
 
@@ -2867,6 +3338,7 @@ class RelayBPDecoder:
             # Skip sync - will be checked at chunk boundary
             all_done = False
         else:
+            self._wait_select()
             all_done = tensors["all_done_flag"].item()
             if all_done:
                 tensors["all_done_flag"].fill_(0)
@@ -3529,6 +4001,19 @@ class RelayBPDecoder:
                 active_idx, B_active = self._compact_active_indices_on_device(tensors, B, gpu_idx)
                 # Store old count for device-side comparison
                 tensors["old_active_count"].fill_(B_active)
+                if self._msg_slot and 0 < B_active < B:
+                    # Slot layout: messages of the active lanes go to their slot columns.
+                    self._launch_init_messages_with_priors_EB(
+                        tensors["muT"],
+                        tensors["nuT"],
+                        B,
+                        active_idx=active_idx,
+                        B_active=B_active,
+                        graph=graph,
+                        log_prior_ratios=log_prior_ratios,
+                        gpu_idx=gpu_idx,
+                        prior_batched=prior_batched,
+                    )
         else:
             # Non-throughput mode: all lanes are active initially
             device_str = f"cuda:{gpu_idx}"
@@ -3573,8 +4058,10 @@ class RelayBPDecoder:
             # Update iteration counters (iteration-fused method handles this internally)
         else:
             # Throughput mode: per-iteration loop
+            c2v_ahead = False
             for t in range(pre_iter_count):
                 tensors["in_leg"].fill_(1)
+                skip_sync = (t + 1) % self._done_check_interval != 0 and t != pre_iter_count - 1
                 active_idx, B_active, all_done = self._run_bp_iteration(
                     t,
                     tensors,
@@ -3588,9 +4075,15 @@ class RelayBPDecoder:
                     force_hard=True,
                     prior_batched=prior_batched,
                     wj_override=wj_override,
+                    skip_all_done_sync=skip_sync,
+                    c2v_pre_launched=c2v_ahead,
+                    prelaunch_next_c2v=self._overlap and skip_sync and t + 1 < pre_iter_count,
                 )
+                c2v_ahead = self._overlap and skip_sync and t + 1 < pre_iter_count
                 if all_done:
                     break
+                if not skip_sync:
+                    active_idx, B_active = self._maybe_recompact(tensors, B, active_idx, B_active)
 
         # Parity and selection already ran after the last pre-iteration, in both perf modes.
         # With pre_iter_count == 0 no iteration has run yet; relay leg 1 overwrites this.
@@ -3786,7 +4279,11 @@ class RelayBPDecoder:
                 )
             else:
                 # Throughput mode: per-iteration loop (configs cached automatically on first call)
+                c2v_ahead = False
                 for t in range(self.set_max_iter):
+                    skip_sync = (
+                        t + 1
+                    ) % self._done_check_interval != 0 and t != self.set_max_iter - 1
                     active_idx, B_active, all_done = self._run_bp_iteration(
                         t,
                         tensors,
@@ -3800,9 +4297,19 @@ class RelayBPDecoder:
                         force_hard=False,
                         prior_batched=prior_batched,
                         wj_override=wj_override,
+                        skip_all_done_sync=skip_sync,
+                        c2v_pre_launched=c2v_ahead,
+                        prelaunch_next_c2v=self._overlap
+                        and skip_sync
+                        and t + 1 < self.set_max_iter,
                     )
+                    c2v_ahead = self._overlap and skip_sync and t + 1 < self.set_max_iter
                     if all_done:
                         break
+                    if not skip_sync:
+                        active_idx, B_active = self._maybe_recompact(
+                            tensors, B, active_idx, B_active
+                        )
 
             # Parity and selection already ran after the last iteration of the leg.
             # The first leg that ran iterations is relay leg 1 when pre_iter_count == 0.

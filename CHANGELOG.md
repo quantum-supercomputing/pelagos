@@ -22,6 +22,15 @@ All notable changes to Pelagos are documented in this file. The format is based 
   a paired statistical comparison (McNemar on failures and convergence, iteration shift)
   for changes that are not bit-identical. No decoder changes. See
   [docs/benchmarking.md](docs/benchmarking.md).
+- Opt-in throughput switches for `RelayBPDecoder` in throughput mode, also accepted in
+  `RelayDecoder`'s `backend_config`: `v2c_kernel="vtile"` (variable-tiled v2c kernel),
+  `tail_max_active` (separately tuned kernel configs for the last few active lanes),
+  `done_check_interval` (read the all-done flag every N iterations), `msg_layout="slot"`
+  (messages indexed by active-lane slot), `c2v_msg="code"` (compressed check-to-variable
+  messages), `recompact_frac` (rebuild the active-lane list when few lanes remain),
+  `parity="sparse"` (incremental parity) and `overlap_select` (parity, select and freeze on a
+  second CUDA stream). All are off by default, and each leaves every output bitwise equal
+  to the default path.
 
 ### Fixed
 
