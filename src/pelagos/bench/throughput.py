@@ -41,6 +41,26 @@ RELAY_DEFAULTS: dict[str, Any] = {
     "seed": 1234,
 }
 
+# Named decoder settings for --preset. "default" is RELAY_DEFAULTS. The "paper-*" presets are
+# Table I of "Scaling Pêlagos: Multi-GPU Orchestration for Relay Belief-Propagation
+# Decoding" (arXiv:2611.16285), for the bundled [[144,12,12]] and [[288,12,18]] memory_choi_XZ
+# circuits; they differ only in the memory-strength interval.
+_PAPER: dict[str, Any] = {
+    "gamma0": 0.125,
+    "pre_iter": 80,
+    "num_sets": 50,
+    "set_max_iter": 60,
+    "stop_nconv": 1,
+    "algo": "relay",
+    "data_type": "float32",
+    "seed": 0,
+}
+PRESETS: dict[str, dict[str, Any]] = {
+    "default": dict(RELAY_DEFAULTS),
+    "paper-144": {**_PAPER, "gamma_dist_interval": (-0.24, 0.66)},
+    "paper-288": {**_PAPER, "gamma_dist_interval": (-0.161, 0.815)},
+}
+
 _RUST_KEYS = (
     "gamma0",
     "pre_iter",
@@ -448,12 +468,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--outputs", type=Path, default=None)
     p.add_argument("--shots-per-call", type=int, default=None, help="multiple of --B")
     p.add_argument("--max-seconds", type=float, default=None)
-    p.add_argument("--relay-kwargs", default="{}", help="JSON merged into RELAY_DEFAULTS")
+    p.add_argument(
+        "--preset",
+        choices=sorted(PRESETS),
+        default="default",
+        help="named decoder settings (see PRESETS); --relay-kwargs is applied on top",
+    )
+    p.add_argument("--relay-kwargs", default="{}", help="JSON merged into the preset")
     a = p.parse_args(argv)
     w = load_workload(a.name, a.circuit)
+    relay_kwargs = {**PRESETS[a.preset], **json.loads(a.relay_kwargs)}
     r = run_benchmark(
         w,
-        DecoderSpec(mode=a.mode, relay_kwargs={**RELAY_DEFAULTS, **json.loads(a.relay_kwargs)}),
+        DecoderSpec(mode=a.mode, relay_kwargs=relay_kwargs),
         B=a.B,
         n_batches=a.n_batches,
         seed=a.seed,
@@ -461,10 +488,11 @@ def main(argv: list[str] | None = None) -> None:
         max_seconds=a.max_seconds,
         shots_per_call=a.shots_per_call,
     )
+    row = {**dataclasses.asdict(r), "preset": a.preset, "relay_kwargs": relay_kwargs}
     a.out.parent.mkdir(parents=True, exist_ok=True)
     with a.out.open("a") as f:
-        f.write(json.dumps(dataclasses.asdict(r)) + "\n")
-    print(json.dumps(dataclasses.asdict(r)))
+        f.write(json.dumps(row) + "\n")
+    print(json.dumps(row))
 
 
 if __name__ == "__main__":

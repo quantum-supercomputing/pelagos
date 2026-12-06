@@ -21,8 +21,10 @@ to compare runs: the autotune cache path and hash (and whether the run wrote it)
 the package sources, the GPU name, and `gpu_busy`, set when another process used the GPU or
 its state could not be read.
 
-- `--relay-kwargs '{"stop_nconv": 1}'` merges `RelayBPDecoder` arguments into the defaults
-  (`pelagos.bench.throughput.RELAY_DEFAULTS`).
+- `--preset` picks named decoder settings (`pelagos.bench.throughput.PRESETS`, see below),
+  `default` when omitted.
+- `--relay-kwargs '{"stop_nconv": 1}'` merges `RelayBPDecoder` arguments into the preset.
+  The output line records the preset and the resulting decoder arguments.
 - `--mode rust` decodes with the Rust reference (`relay-bp`) on all CPU cores.
 - `--outputs run.npz` saves per-shot `fail`, `converged`, `found_count`, `iterations`,
   `weights` and a correction hash `ehash`, for the comparisons below.
@@ -32,6 +34,27 @@ Shots are sampled from the circuit with `--seed`, so two runs with the same seed
 size decode the same shots. When the detector error model contains mechanisms that always
 occur, `CheckMatrices.from_dem` prunes them; the workload XORs `syndrome_bias` into every
 sampled syndrome and `observables_bias` into every predicted observable vector.
+
+### Presets
+
+| preset | settings |
+|---|---|
+| `default` | 80 pre-iterations, 100 relay legs of 60 iterations, `stop_nconv=5`, γ0 = 0.1, γ interval [−0.24, 0.66], float32 |
+| `paper-144` | Table I of [arXiv:2611.16285](https://arxiv.org/abs/2611.16285) for [[144,12,12]]: 80 pre-iterations, 50 relay legs of 60 iterations, `stop_nconv=1`, γ0 = 0.125, γ interval [−0.24, 0.66], relay seed 0, float32 |
+| `paper-288` | as `paper-144`, with the [[288,12,18]] γ interval [−0.161, 0.815] |
+
+The paper presets go with the bundled `memory_choi_XZ` circuits at p = 0.003, whose detector
+error models are the ones of the paper. For example:
+
+```bash
+uv run python -m pelagos.bench.throughput --preset paper-144 \
+  --circuit "$(ls tests/testdata/bicycle_bivariate/circuit=bicycle_bivariate_144_12_12_memory_choi_XZ,*error_rate=0.003,*)" \
+  --name bb144_xz --B 1024 --n-batches 10 --out results.jsonl
+```
+
+On one NVIDIA H100 80GB HBM3 this decodes about 960 shots/s for [[144,12,12]] and 320 to 330 for
+[[288,12,18]] (paper preset, B = 1024). The paper reports end-to-end decodes/s, which also
+include host preprocessing.
 
 ## Kernel timings
 

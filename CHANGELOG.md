@@ -10,6 +10,10 @@ All notable changes to Pelagos are documented in this file. The format is based 
 
 ### Added
 
+- `pelagos.bench.throughput --preset`: named decoder settings. `default` keeps the previous
+  settings; `paper-144` and `paper-288` are Table I of "Scaling Pêlagos" (arXiv:2611.16285)
+  for the bundled [[144,12,12]] and [[288,12,18]] XZ circuits. Each output line records the
+  preset and the decoder arguments used.
 - Opt-in process-per-GPU execution (`backend_config={"execution": "process"}` in
   `RelayDecoder`, or `pelagos.process.ProcessRelayBPDecoder`), with one persistent worker per
   GPU, parallel host-side preparation of syndromes and observables, and decoded errors
