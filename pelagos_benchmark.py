@@ -813,6 +813,8 @@ def run_bp_experiment_core(
         while total < max_shots:
             n = min(batch, max_shots - total)
             det, obs, errors = sampler.sample(n, return_errors=True)
+            if check_matrices.kept_columns is not None:  # drop pruned mechanisms (#15)
+                errors = errors[:, check_matrices.kept_columns]
             syndromes = np.asarray((H @ errors.astype(np.int8).T) % 2, dtype=np.uint8).T
             true_obs = np.asarray((O @ errors.astype(np.int8).T) % 2, dtype=np.uint8).T
             for i in range(n):
@@ -1183,6 +1185,11 @@ def run_bp_experiment_core(
             if total_errors >= target_errors or total_samples_processed >= effective_max_shots:
                 break
             det, obs, errors = sampler.sample(batch, return_errors=True)
+            if check_matrices.kept_columns is not None:
+                # The decoder has only the columns pruning kept. A pruned mechanism's bit is
+                # constant, so the kept columns give the syndrome and observables up to the
+                # biases, which cancel in the predicted-vs-true comparison (#15).
+                errors = errors[:, check_matrices.kept_columns]
             batch_count += 1
             global_start = total_samples_processed
             chunk_global_starts.append(global_start)

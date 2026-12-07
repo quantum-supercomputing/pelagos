@@ -297,3 +297,54 @@ def test_from_dem_keeps_single_hyperedge_edge_priors_exact():
         p = m.priors[incidence.indices[incidence.indptr[row]:incidence.indptr[row + 1]]]
         np.testing.assert_allclose(priors[row], (1 - np.prod(1 - 2 * p)) / 2, rtol=1e-12)
     assert np.all(priors[multi] < (incidence @ m.priors)[multi])
+
+
+def test_kept_columns_let_sampled_dem_errors_drive_the_pruned_matrices():
+    # #15: callers that sample DEM errors (stim's return_errors=True, as pelagos_benchmark.py
+    # does) must restrict them to the kept columns. A pruned mechanism's error bit is then
+    # constant (0 for never, 1 for always), so the kept columns reproduce the detectors up to
+    # syndrome_bias and the observables up to observables_bias.
+    stim = pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
+    CheckMatrices = _load_check_matrices_class()
+    circuit = stim.Circuit(
+        """
+        R 0 1 2
+        X_ERROR(1) 0
+        X_ERROR(0.1) 1
+        X_ERROR(0.2) 2
+        M 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-3]
+        OBSERVABLE_INCLUDE(1) rec[-2]
+        """
+    )
+    dem = circuit.detector_error_model()
+    cm = CheckMatrices.from_dem(dem)
+    assert dem.num_errors == 3 and cm.check_matrix.shape[1] == 2
+    np.testing.assert_array_equal(cm.kept_columns, [1, 2])
+
+    det, obs, err = dem.compile_sampler(seed=0).sample(500, return_errors=True)
+    e = err[:, cm.kept_columns].astype(np.uint8).T
+    H, O = cm.check_matrix.tocsr(), cm.observables_matrix.tocsr()
+    np.testing.assert_array_equal((H @ e % 2).T, det.astype(np.uint8) ^ cm.syndrome_bias)
+    np.testing.assert_array_equal((O @ e % 2).T, obs.astype(np.uint8) ^ cm.observables_bias)
+
+
+def test_kept_columns_is_none_when_nothing_is_pruned():
+    CheckMatrices = _load_check_matrices_class()
+    H = csc_matrix(np.array([[1, 0], [1, 1]], dtype=np.uint8))
+    O = csc_matrix(np.array([[1, 0]], dtype=np.uint8))
+    assert CheckMatrices(H, O, np.array([0.1, 0.2])).prune_decided_errors().kept_columns is None
+
+
+def test_kept_columns_compose_across_two_prunings():
+    CheckMatrices = _load_check_matrices_class()
+    H = csc_matrix(np.eye(4, dtype=np.uint8))
+    O = csc_matrix(np.zeros((1, 4), dtype=np.uint8))
+    first = CheckMatrices(H, O, np.array([0.1, 0.0, 0.2, 0.3])).prune_decided_errors()
+    np.testing.assert_array_equal(first.kept_columns, [0, 2, 3])
+    first.error_priors[1] = 1.0  # original column 2 now decided as always occurring
+    second = first.prune_decided_errors()
+    np.testing.assert_array_equal(second.kept_columns, [0, 3])

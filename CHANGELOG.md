@@ -32,6 +32,11 @@ All notable changes to Pelagos are documented in this file. The format is based 
   combination `(1 - prod(1 - 2 p_i)) / 2`; an edge used by one hyperedge keeps its prior
   exactly. Only DEMs that `from_dem` decomposes are affected: the bundled bivariate-bicycle
   circuits take the undecomposed path and get the same matrices as before.
+- `pelagos_benchmark.py` sampled per-mechanism errors over every DEM mechanism, but decoded
+  them with the pruned check matrices, so a DEM with an always- or never-occurring mechanism
+  failed the decoder's column check (#15). `CheckMatrices` now records `kept_columns`, the
+  columns that pruning kept (`None` when nothing is pruned), and the benchmark keeps only those
+  columns of each sampled batch. The bundled circuits prune nothing and are unaffected.
 
 ## [0.1.0] - Unreleased
 

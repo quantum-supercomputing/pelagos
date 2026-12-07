@@ -26,6 +26,9 @@ class CheckMatrices:
     error_priors: np.ndarray
     syndrome_bias: np.ndarray | None = None
     observables_bias: np.ndarray | None = None
+    # Indices of the columns that pruning kept, into the columns before any pruning, or None
+    # when no column was pruned (the columns then line up with the input one to one).
+    kept_columns: np.ndarray | None = None
 
     @classmethod
     def from_dem(
@@ -97,6 +100,12 @@ class CheckMatrices:
         not apply them: callers XOR ``syndrome_bias`` into each syndrome before decoding
         and ``observables_bias`` into each predicted observable vector after it.
 
+        ``kept_columns`` lists the remaining columns as indices into the columns before
+        pruning (``None`` when nothing is pruned). Callers that sample per-mechanism errors
+        instead of syndromes (for example stim's ``return_errors=True`` on an undecomposed
+        DEM) select ``errors[:, kept_columns]``: the dropped mechanisms' bits are constant, so
+        the kept columns then give the syndromes and observables up to the two biases.
+
         Args:
             threshold: A threshold magnitude to clamp probabilities of 0+threshold -> 0 and 1-threshold -> 1 for error pruning.
                 Must satisfy ``0 <= threshold < 0.5``: at 0.5 or more the two ranges overlap and a
@@ -122,6 +131,11 @@ class CheckMatrices:
         check_matrix = self.check_matrix[:, keep]
         observables_matrix = self.observables_matrix[:, keep]
         error_priors = self.error_priors[keep]
+        if len(prune):
+            before = self.kept_columns if self.kept_columns is not None else np.arange(len(self.error_priors))
+            kept_columns = before[keep]
+        else:
+            kept_columns = self.kept_columns
 
         return CheckMatrices(
             check_matrix=check_matrix,
@@ -129,6 +143,7 @@ class CheckMatrices:
             error_priors=error_priors,
             syndrome_bias=syndrome_bias,
             observables_bias=observables_bias,
+            kept_columns=kept_columns,
         )
 
 
