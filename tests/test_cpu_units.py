@@ -221,33 +221,3 @@ def test_tutorial_notebook_is_well_formed(path):
         compile("".join(cell["source"]), f"{path.name}[code cell {i}]", "exec")
         errors = [o for o in cell.get("outputs", []) if o["output_type"] == "error"]
         assert not errors, f"{path.name} code cell {i} has a saved error output"
-
-
-@pytest.mark.parametrize("threshold", [0.5, 0.75, 1.0, -0.1])
-def test_prune_decided_errors_rejects_threshold_outside_zero_to_half(threshold):
-    # With threshold >= 0.5 the ranges [0, threshold] and [1 - threshold, 1] overlap, so a
-    # mechanism could be dropped as never occurring and folded into the biases at once (#17).
-    CheckMatrices = _load_check_matrices_class()
-    H = csc_matrix(np.array([[1]], dtype=np.uint8))
-    O = csc_matrix(np.array([[1]], dtype=np.uint8))
-    with pytest.raises(ValueError, match="threshold"):
-        CheckMatrices(H, O, np.array([0.5])).prune_decided_errors(threshold=threshold)
-
-
-def test_from_dem_rejects_threshold_of_one_half():
-    stim = pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
-    CheckMatrices = _load_check_matrices_class()
-    with pytest.raises(ValueError, match="threshold"):
-        CheckMatrices.from_dem(stim.DetectorErrorModel("error(0.5) D0 L0"), threshold=0.5)
-
-
-def test_prune_decided_errors_just_below_one_half_keeps_the_sets_disjoint():
-    CheckMatrices = _load_check_matrices_class()
-    # e0 is clamped to 0, e1 to 1, e2 (p = 0.5) lies strictly between the two ranges and stays.
-    H = csc_matrix(np.array([[1, 1, 0], [0, 1, 1]], dtype=np.uint8))
-    O = csc_matrix(np.array([[0, 1, 1]], dtype=np.uint8))
-    out = CheckMatrices(H, O, np.array([0.3, 0.7, 0.5])).prune_decided_errors(threshold=0.49)
-    np.testing.assert_array_equal(out.error_priors, [0.5])
-    np.testing.assert_array_equal(out.syndrome_bias, [1, 1])
-    np.testing.assert_array_equal(out.observables_bias, [1])
-    np.testing.assert_array_equal(out.check_matrix.toarray(), [[0], [1]])

@@ -22,10 +22,6 @@ All notable changes to Pelagos are documented in this file. The format is based 
   default) computed `observables_bias` from the detector check matrix, so it equalled
   `syndrome_bias`. It now uses the observables matrix, and both biases are 1-D `uint8`
   arrays. Only DEMs with mechanisms of prior at least `1 - threshold` were affected.
-- `CheckMatrices.prune_decided_errors` and `CheckMatrices.from_dem` now reject a `threshold`
-  outside `[0, 0.5)` with a `ValueError`. At 0.5 or more a mechanism could fall in both the
-  never-occurring and the always-occurring range, so it was removed from the matrices and also
-  folded into both biases (#17). The default `threshold=0.0` is unchanged.
 
 ## [0.1.0] - Unreleased
 
