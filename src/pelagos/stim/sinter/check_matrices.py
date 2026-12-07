@@ -43,6 +43,11 @@ class CheckMatrices:
                 If none, we try to detect if decomposable to reduce decoding time.
             prune_decided_errors: Prune decided errors at construction time.
             threshold: A threshold magnitude to clamp probabilities of 0+threshold -> 0 and 1-threshold -> 1 for error pruning.
+                Must satisfy ``0 <= threshold < 0.5`` when pruning (see ``prune_decided_errors``).
+
+        Raises:
+            ValueError: If the dem is not decomposable as requested, or if pruning with a
+                ``threshold`` outside ``[0, 0.5)``.
         """
         # We use belief matchings utilities to extract the decoding matrices
         try:
@@ -94,7 +99,14 @@ class CheckMatrices:
 
         Args:
             threshold: A threshold magnitude to clamp probabilities of 0+threshold -> 0 and 1-threshold -> 1 for error pruning.
+                Must satisfy ``0 <= threshold < 0.5``: at 0.5 or more the two ranges overlap and a
+                mechanism would be both dropped as never occurring and folded into the biases.
+
+        Raises:
+            ValueError: If ``threshold`` is outside ``[0, 0.5)``.
         """
+        if not 0.0 <= threshold < 0.5:
+            raise ValueError(f"threshold must satisfy 0 <= threshold < 0.5, got {threshold}")
         to_zero = np.argwhere(self.error_priors <= 0.0 + threshold).reshape(-1)
         to_one = np.argwhere(self.error_priors >= 1.0 - threshold).reshape(-1)
 
