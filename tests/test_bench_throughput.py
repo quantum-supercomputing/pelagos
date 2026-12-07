@@ -194,3 +194,41 @@ def test_shots_per_call_refill_stats(tmp_path: Path) -> None:
     assert_bit_identical(dict(np.load(tmp_path / "a.npz")), dict(np.load(tmp_path / "b.npz")))
     with pytest.raises(ValueError, match="multiple"):
         run_benchmark(W18, DecoderSpec(mode="relay"), B=64, n_batches=1, seed=3, shots_per_call=100)
+
+
+def test_run_benchmark_rejects_zero_batches() -> None:
+    # Review of #8: n_batches=0 crashed in np.concatenate after the warm-up.
+    from pelagos.bench.throughput import DecoderSpec, run_benchmark
+
+    with pytest.raises(ValueError, match="n_batches"):
+        run_benchmark(None, DecoderSpec(mode="relay"), B=8, n_batches=0, seed=0)
+
+
+def test_throughput_cli_rejects_zero_batches(tmp_path) -> None:
+    from pelagos.bench.throughput import main
+
+    with pytest.raises(SystemExit):
+        main(["--circuit", str(tmp_path / "none.stim"), "--name", "x", "--B", "8", "--n-batches", "0", "--out", str(tmp_path / "o.jsonl")])
+
+
+@pytest.mark.parametrize("own_pid_listed", [True, False])
+def test_gpu_state_handles_unset_visible_devices_and_pid_namespaces(monkeypatch, own_pid_listed) -> None:
+    # Review of #8: device 1 with CUDA_VISIBLE_DEVICES unset raised IndexError, and in a
+    # container (host PIDs) the benchmark counted its own process as foreign.
+    import os
+    from pelagos.bench import throughput as tp
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(tp.torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(tp.torch.cuda, "get_device_name", lambda dev: "fake")
+    seen = []
+
+    def fake_smi(visible, *query):
+        seen.append(visible)
+        if "--query-compute-apps=pid" in query:
+            return f"{os.getpid() if own_pid_listed else 999999}\n"
+        return "0, 10\n"
+
+    monkeypatch.setattr(tp, "_nvidia_smi", fake_smi)
+    name, util, mem, foreign = tp._gpu_state()
+    assert seen[0] == "1" and (util, mem) == (0, 10) and foreign == 0

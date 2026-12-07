@@ -43,3 +43,19 @@ def test_bench_kernels_reports_both_kernels() -> None:
     assert set(full) >= {"c2v", "v2c"} and set(few) >= {"c2v", "v2c"}
     assert all(v > 0 for v in (*full.values(), *few.values()))
     assert few["c2v"] < 3 * full["c2v"] and few["v2c"] < 3 * full["v2c"]
+
+
+def test_bench_kernels_rejects_b_active_outside_one_to_b() -> None:
+    # Review of #8: B_active > B indexed lanes the buffers do not have. Checked before any GPU work.
+    from pelagos.bench.kernel_bench import bench_kernels
+
+    for bad in (0, 11):
+        with pytest.raises(ValueError, match="B_active"):
+            bench_kernels(None, 10, bad)
+
+
+def test_kernel_bench_cli_rejects_b_active_above_b(tmp_path) -> None:
+    from pelagos.bench.kernel_bench import main
+
+    with pytest.raises(SystemExit):
+        main(["--circuit", str(tmp_path / "none.stim"), "--name", "x", "--B", "100", "--B-active", "10,1000"])

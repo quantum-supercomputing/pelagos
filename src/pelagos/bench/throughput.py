@@ -198,12 +198,17 @@ def _nvidia_smi(visible: str, *query: str) -> str:
 def _gpu_state() -> tuple[str, int, int, int]:
     dev = torch.cuda.current_device()
     name = torch.cuda.get_device_name(dev)
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[dev].strip() or str(dev)
     try:
+        # nvidia-smi numbers GPUs physically; map the torch index through CUDA_VISIBLE_DEVICES
+        # when it covers this device, else use the index itself.
+        listed = [x.strip() for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
+        visible = listed[dev] if dev < len(listed) and listed[dev] else str(dev)
         out = _nvidia_smi(visible, "--query-gpu=utilization.gpu,memory.used")
         util, mem = (int(x) for x in out.strip().split(","))
-        pids = _nvidia_smi(visible, "--query-compute-apps=pid").split()
-        foreign = sum(1 for p in pids if p.strip().isdigit() and int(p) != os.getpid())
+        pids = [int(p) for p in _nvidia_smi(visible, "--query-compute-apps=pid").split() if p.strip().isdigit()]
+        # This process holds a CUDA context by now. In a PID namespace (containers) nvidia-smi
+        # reports host PIDs, so our own PID never matches; count one listed app as ours then.
+        foreign = len(pids) - 1 if os.getpid() in pids else max(len(pids) - 1, 0)
     except (OSError, subprocess.SubprocessError, ValueError):
         util, mem, foreign = -1, -1, -1
     return name, util, mem, foreign
@@ -236,7 +241,9 @@ def build_decoder(w: Workload, spec: DecoderSpec) -> DecodeFn:
 
         kw = {k: spec.relay_kwargs[k] for k in _RUST_KEYS if k in spec.relay_kwargs}
         rust = relay_bp.RelayDecoderF32(w.H, error_priors=w.priors, **kw)
-        runner = relay_bp.ObservableDecoderRunner(rust, np.empty((1, 1)))
+        # The runner needs the observables matrix; decodings do not depend on it, but pass
+        # the real one rather than a placeholder of the wrong shape.
+        runner = relay_bp.ObservableDecoderRunner(rust, w.obs)
 
         with np.errstate(divide="ignore"):
             llr = np.log((1.0 - w.priors) / w.priors)
@@ -328,6 +335,9 @@ def run_benchmark(
     Raises:
         ValueError: If shots_per_call is not a positive multiple of B.
     """
+    if n_batches < 1:
+        # With no timed batch there is nothing to report; np.concatenate of no batches fails.
+        raise ValueError(f"n_batches must be at least 1, got {n_batches}")
     if shots_per_call is not None and (shots_per_call < B or shots_per_call % B):
         raise ValueError(f"shots_per_call={shots_per_call} must be a positive multiple of B={B}")
     per_call = 1 if shots_per_call is None else shots_per_call // B
@@ -476,6 +486,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--relay-kwargs", default="{}", help="JSON merged into the preset")
     a = p.parse_args(argv)
+    if a.n_batches < 1:
+        p.error(f"--n-batches must be at least 1, got {a.n_batches}")
     w = load_workload(a.name, a.circuit)
     relay_kwargs = {**PRESETS[a.preset], **json.loads(a.relay_kwargs)}
     r = run_benchmark(
