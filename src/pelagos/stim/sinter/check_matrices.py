@@ -70,7 +70,7 @@ class CheckMatrices:
         if decomposed_hyperedges:
             observables_matrix = dem_matrices.edge_observables_matrix
             check_matrix = dem_matrices.edge_check_matrix
-            error_priors = dem_matrices.hyperedge_to_edge_matrix @ dem_matrices.priors
+            error_priors = _edge_priors(dem_matrices.hyperedge_to_edge_matrix, dem_matrices.priors)
         else:
             observables_matrix = dem_matrices.observables_matrix
             check_matrix = dem_matrices.check_matrix
@@ -130,6 +130,33 @@ class CheckMatrices:
             syndrome_bias=syndrome_bias,
             observables_bias=observables_bias,
         )
+
+
+def _edge_priors(hyperedge_to_edge_matrix, priors: np.ndarray) -> np.ndarray:
+    """Return the probability that each edge flips, from the hyperedges that decompose onto it.
+
+    Independent hyperedges that share an edge flip it in XOR, so an edge used by hyperedges of
+    priors ``p_i`` has probability ``(1 - prod(1 - 2 p_i)) / 2``. Their plain sum overstates
+    it and can reach 1 or more, which made ``prune_decided_errors`` drop an uncertain edge as
+    always occurring (#16). An edge used by a single hyperedge keeps that prior exactly.
+    """
+    incidence = hyperedge_to_edge_matrix.tocsr()
+    priors = np.asarray(priors, dtype=np.float64)
+    counts = np.diff(incidence.indptr)
+    edge_priors = np.zeros(incidence.shape[0], dtype=np.float64)
+
+    single = counts == 1
+    edge_priors[single] = priors[incidence.indices[incidence.indptr[:-1][single]]]
+
+    multi = counts > 1
+    if multi.any():
+        # One product of (1 - 2 p_i) per non-empty row. Empty rows share their start index
+        # with the next row, so each segment ends exactly where its row ends.
+        nonempty = counts > 0
+        factors = 1.0 - 2.0 * priors[incidence.indices]
+        products = np.multiply.reduceat(factors, incidence.indptr[:-1][nonempty])
+        edge_priors[multi] = (1.0 - products[multi[nonempty]]) / 2.0
+    return edge_priors
 
 
 def _column_parity(matrix: csc_matrix, columns: np.ndarray) -> np.ndarray:

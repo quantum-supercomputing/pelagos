@@ -26,6 +26,12 @@ All notable changes to Pelagos are documented in this file. The format is based 
   outside `[0, 0.5)` with a `ValueError`. At 0.5 or more a mechanism could fall in both the
   never-occurring and the always-occurring range, so it was removed from the matrices and also
   folded into both biases (#17). The default `threshold=0.0` is unchanged.
+- `CheckMatrices.from_dem` combined the priors of decomposed hyperedges that share an edge by
+  adding them, which overstates the edge's probability and can reach 1 or more, so pruning
+  dropped an uncertain edge as always occurring (#16). The edge prior is now the XOR
+  combination `(1 - prod(1 - 2 p_i)) / 2`; an edge used by one hyperedge keeps its prior
+  exactly. Only DEMs that `from_dem` decomposes are affected: the bundled bivariate-bicycle
+  circuits take the undecomposed path and get the same matrices as before.
 
 ## [0.1.0] - Unreleased
 

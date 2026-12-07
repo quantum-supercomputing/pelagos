@@ -251,3 +251,49 @@ def test_prune_decided_errors_just_below_one_half_keeps_the_sets_disjoint():
     np.testing.assert_array_equal(out.syndrome_bias, [1, 1])
     np.testing.assert_array_equal(out.observables_bias, [1])
     np.testing.assert_array_equal(out.check_matrix.toarray(), [[0], [1]])
+
+
+def test_from_dem_combines_shared_edge_priors_as_xor():
+    # Two independent hyperedges of prior 0.6 decompose onto the same edge D0 D1 L0. The edge
+    # flips when exactly one of them fires: 0.6 * 0.4 + 0.4 * 0.6 = 0.48, not 0.6 + 0.6 (#16).
+    stim = pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
+    CheckMatrices = _load_check_matrices_class()
+    dem = stim.DetectorErrorModel("""
+        error(0.6) D0 D1 L0 ^ D2
+        error(0.6) D0 D1 L0 ^ D3
+    """)
+    cm = CheckMatrices.from_dem(dem, prune_decided_errors=False)
+    np.testing.assert_allclose(cm.error_priors, [0.48, 0.6, 0.6])
+
+    det = dem.compile_sampler(seed=0).sample(100_000)[0]
+    assert abs(det[:, 0].mean() - 0.48) < 0.01
+
+    # The shared edge is no longer mistaken for an always-on mechanism.
+    pruned = CheckMatrices.from_dem(dem)
+    assert pruned.check_matrix.shape[1] == 3
+    assert pruned.syndrome_bias is None and pruned.observables_bias is None
+
+
+def test_from_dem_keeps_single_hyperedge_edge_priors_exact():
+    # An edge used by one hyperedge keeps that hyperedge's prior bit for bit, so decomposed
+    # DEMs whose edges are not shared get exactly the same matrices as before.
+    stim = pytest.importorskip("stim", reason="stim not installed (install the 'stim' extra)")
+    CheckMatrices = _load_check_matrices_class()
+    from beliefmatching import detector_error_model_to_check_matrices
+
+    dem = stim.Circuit.generated(
+        "surface_code:rotated_memory_x", distance=3, rounds=3,
+        after_clifford_depolarization=0.01,
+    ).detector_error_model(decompose_errors=True)
+    m = detector_error_model_to_check_matrices(dem)
+    incidence = m.hyperedge_to_edge_matrix.tocsr()
+    single = np.diff(incidence.indptr) == 1
+    assert single.any() and not single.all()
+
+    priors = CheckMatrices.from_dem(dem, prune_decided_errors=False).error_priors
+    np.testing.assert_array_equal(priors[single], (incidence @ m.priors)[single])
+    multi = np.flatnonzero(~single)
+    for row in multi:
+        p = m.priors[incidence.indices[incidence.indptr[row]:incidence.indptr[row + 1]]]
+        np.testing.assert_allclose(priors[row], (1 - np.prod(1 - 2 * p)) / 2, rtol=1e-12)
+    assert np.all(priors[multi] < (incidence @ m.priors)[multi])
