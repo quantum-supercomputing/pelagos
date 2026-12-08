@@ -261,6 +261,8 @@ class RelayDecoder:
             recompact_frac=float(backend_config.get("recompact_frac", 0.0)),
             parity=str(backend_config.get("parity", "gather")),
             mu_dtype=str(backend_config.get("mu_dtype", "same")),
+            sum_nu=(None if backend_config.get("sum_nu") is None
+                    else bool(backend_config["sum_nu"])),
             overlap_select=bool(backend_config.get("overlap_select", False)),
             refill=bool(backend_config.get("refill", False)),
             refill_slots=int(backend_config.get("refill_slots", 1000)),

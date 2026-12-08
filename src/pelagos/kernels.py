@@ -664,6 +664,106 @@ def _c2v_tile_out(mu_tile, mask2d, min1, min2, cnt1, sign_prod, deg_is_one, alph
     return nu_new
 
 
+@triton.jit
+def _c2v_mu_tile(
+    muT, nuT, edge_var, sn_lam, sn_sum, nuc, chk_m1, chk_m2, chk_sp, edge_chk,
+    evec, mrow, mc, ms, mask2d,
+    MU16: tl.constexpr, SUM_NU: tl.constexpr, CODE: tl.constexpr, dtype_enum: tl.constexpr,
+):
+    """Incoming variable-to-check messages of one edge tile, in the storage dtype of muT.
+
+    With SUM_NU the per-edge muT row is not stored: the tile is rebuilt as
+        mu = sn_lam[var, lane] + (sn_sum[var, lane] - nu[edge, lane])
+    from the per-variable mixed belief and nu sum (sn_lam, sn_sum, [V, ms]) and the previous
+    check-to-variable message, in the same arithmetic order the v2c kernel used to compute and
+    store muT, so the rebuilt value is the same bit pattern (including the muT rounding when
+    it is fp16, and the MU16 saturation).
+    """
+    if SUM_NU:
+        v = tl.load(edge_var + evec, mask=mrow, other=0)
+        coff = v[:, None] * ms + mc[None, :]
+        lam_g = tl.load(sn_lam + coff, mask=mask2d, other=0.0)
+        sn_g = tl.load(sn_sum + coff, mask=mask2d, other=0.0)
+        if CODE:
+            nu_old = _nu_from_code(
+                nuc,
+                chk_m1,
+                chk_m2,
+                chk_sp,
+                edge_chk,
+                evec,
+                mrow,
+                mask2d,
+                ms,
+                mc,
+                dtype_enum,
+            )  # fmt: skip
+        else:
+            nu_old = tl.load(nuT + evec[:, None] * ms + mc[None, :], mask=mask2d, other=0.0)
+        mu_tile = lam_g + (sn_g - nu_old)
+        if MU16:
+            mu_tile = tl.minimum(tl.maximum(mu_tile, -60000.0), 60000.0)
+            mu_tile = mu_tile.to(tl.float16).to(tl.float32)
+        elif dtype_enum == 0:
+            mu_tile = mu_tile.to(tl.float16)
+        elif dtype_enum == 2:
+            mu_tile = mu_tile.to(tl.float64)
+        return mu_tile
+    mu_tile = tl.load(muT + evec[:, None] * ms + mc[None, :], mask=mask2d, other=0.0)
+    if MU16:
+        mu_tile = mu_tile.to(tl.float32)
+    return mu_tile
+
+
+@triton.jit
+def init_sum_nu_state_kernel(
+    sn_lam,
+    sn_sum,
+    log_prior_ratios,  # [V] shared or [B,V] per-shot prior log-likelihood ratios
+    V,
+    B,
+    active_idx,  # [B_active] int32 (ignored unless use_active)
+    B_active,
+    use_active: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PRIOR_BATCHED: tl.constexpr = False,
+    S=0,
+    MSG_SLOT: tl.constexpr = False,
+):
+    """Initialize the per-variable nu sum to zero and the mixed belief to the priors.
+
+    Counterpart of ``init_messages_with_priors_EB_kernel`` for the SUM_NU layout: instead of
+    muT[e, lane] = prior it sets sn_lam[var, lane] = prior and sn_sum[var, lane] = 0, so the
+    c2v kernel rebuilds the same initial messages (mu = prior + (0 - nu) with nu = 0).
+    """
+    pid = tl.program_id(axis=0)
+    n = B
+    if use_active and (B_active < B):
+        n = B_active
+    ms = B
+    if S > 0:
+        ms = S
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < (V * n)
+    j = offs // n
+    q = offs % n
+    if use_active and (B_active < B):
+        bs = tl.load(active_idx + q, mask=m, other=0)
+    else:
+        bs = q
+    if MSG_SLOT:
+        pos = q
+    else:
+        pos = bs
+    off = j * ms + pos
+    if PRIOR_BATCHED:
+        prior = tl.load(log_prior_ratios + bs * V + j, mask=m, other=0.0)
+    else:
+        prior = tl.load(log_prior_ratios + j, mask=m, other=0.0)
+    tl.store(sn_lam + off, prior, mask=m)
+    tl.store(sn_sum + off, tl.zeros((BLOCK,), dtype=tl.float32), mask=m)
+
+
 # fmt: on
 # fmt: off
 @triton.jit
@@ -696,6 +796,11 @@ def c2v_min_sum_btile_kernel(
     par=0,
     SPARSE_PAR: tl.constexpr = False,
     MU16: tl.constexpr = False,
+    SUM_NU: tl.constexpr = False,
+    edge_var=0,
+    sn_lam=0,
+    sn_sum=0,
+    edge_chk=0,
 ):
 # fmt: on
     """Check-to-variable min-sum over [E,B] layout, vectorized across BTILE batch lanes.
@@ -747,9 +852,11 @@ def c2v_min_sum_btile_kernel(
         mrow = offs < row_end
         evec = tl.load(chk_edges + offs, mask=mrow, other=0)
         mask2d = (mrow[:, None]) & (mb[None, :])
-        mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-        if MU16:
-            mu_tile = mu_tile.to(tl.float32)
+        mu_tile = _c2v_mu_tile(
+            muT, nuT, edge_var, sn_lam, sn_sum, nuc, chk_m1, chk_m2, chk_sp, edge_chk,
+            evec, mrow, mc, ms, mask2d,
+            MU16=MU16, SUM_NU=SUM_NU, CODE=CODE, dtype_enum=dtype_enum,
+        )  # fmt: skip
         min1, min2, cnt1, neg_parity = _c2v_tile_stats(
             mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
         )
@@ -777,11 +884,11 @@ def c2v_min_sum_btile_kernel(
             mrow = offs < row_end
             evec = tl.load(chk_edges + offs, mask=mrow, other=0)  # [BLOCK_SIZE]
             mask2d = (mrow[:, None]) & (mb[None, :])
-            mu_tile = tl.load(
-                muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0
-            )  # [BLOCK_SIZE, BTILE]
-            if MU16:
-                mu_tile = mu_tile.to(tl.float32)
+            mu_tile = _c2v_mu_tile(
+                muT, nuT, edge_var, sn_lam, sn_sum, nuc, chk_m1, chk_m2, chk_sp, edge_chk,
+                evec, mrow, mc, ms, mask2d,
+                MU16=MU16, SUM_NU=SUM_NU, CODE=CODE, dtype_enum=dtype_enum,
+            )  # fmt: skip
             min1, min2, cnt1, neg_parity = _c2v_tile_stats(
                 mu_tile, mask2d, min1, min2, cnt1, neg_parity, BLOCK_SIZE, dtype_enum
             )
@@ -791,11 +898,6 @@ def c2v_min_sum_btile_kernel(
         par_bit = (neg_parity & 1) ^ syn
         sign_prod = tl.where(par_bit == 0, 1.0, -1.0)
 
-        if CODE:
-            _c2v_store_check(
-                chk_m1, chk_m2, chk_sp, i * ms + mc, mb, min1, min2, par_bit, deg_is_one,
-                alpha, beta, use_alpha, use_beta,
-            )  # fmt: skip
         # PASS 2: compute and store nu over edges×BTILE
         tile = row_start
         while tile < row_end:
@@ -803,9 +905,11 @@ def c2v_min_sum_btile_kernel(
             mrow = offs < row_end
             evec = tl.load(chk_edges + offs, mask=mrow, other=0)
             mask2d = (mrow[:, None]) & (mb[None, :])
-            mu_tile = tl.load(muT + (evec[:, None]) * ms + mc[None, :], mask=mask2d, other=0.0)
-            if MU16:
-                mu_tile = mu_tile.to(tl.float32)
+            mu_tile = _c2v_mu_tile(
+                muT, nuT, edge_var, sn_lam, sn_sum, nuc, chk_m1, chk_m2, chk_sp, edge_chk,
+                evec, mrow, mc, ms, mask2d,
+                MU16=MU16, SUM_NU=SUM_NU, CODE=CODE, dtype_enum=dtype_enum,
+            )  # fmt: skip
             if CODE:
                 code = _c2v_tile_code(mu_tile, mask2d, min1, cnt1)
                 tl.store(nuc + (evec[:, None]) * ms + mc[None, :], code, mask=mask2d)
@@ -816,6 +920,21 @@ def c2v_min_sum_btile_kernel(
                 )  # fmt: skip
                 tl.store(nuT + (evec[:, None]) * ms + mc[None, :], nu_new, mask=mask2d)
             tile += BLOCK_SIZE
+        if CODE:
+            # After PASS 2: with SUM_NU the c2v tile rebuilds mu from the code and the check
+            # data, so this must not overwrite the previous iteration's values before PASS 2
+            # reads them. Nothing in this program reads them afterwards, and other programs
+            # own other checks, so the base path is unaffected.
+            if SUM_NU:
+                # Every warp of this program loads the check data of row i in PASS 2, and
+                # this store does not depend on those loads, so without a barrier one warp
+                # can store the new values while another still reads the old ones. With
+                # num_warps > 1 that changed the outputs, depending on the tuned config.
+                tl.debug_barrier()
+            _c2v_store_check(
+                chk_m1, chk_m2, chk_sp, i * ms + mc, mb, min1, min2, par_bit, deg_is_one,
+                alpha, beta, use_alpha, use_beta,
+            )  # fmt: skip
 
 
 # fmt: off
@@ -978,6 +1097,9 @@ def v2c_and_gamma_vtile_kernel(
     SPARSE_PAR: tl.constexpr = False,
     MU16: tl.constexpr = False,
     WRITE_LAM: tl.constexpr = True,
+    SUM_NU: tl.constexpr = False,
+    sn_lam=0,
+    sn_sum=0,
 ):
     """Variable-to-check + gamma mixing on [E,B] layout, tiled over VBLOCK variables x BTILE lanes.
 
@@ -987,6 +1109,11 @@ def v2c_and_gamma_vtile_kernel(
     bt*BTILE .. bt*BTILE+BTILE-1, and loops over edge slots up to the largest degree among its
     variables. Lanes with active == 0 are not read or written.
     With WRITE_LAM False the mixed prior is not stored to lam.
+    With SUM_NU the outgoing per-edge messages are not written (muT is left untouched): the
+    variable-level mixed belief and nu sum are stored instead, in a [V, ms] variable-major
+    layout, and the c2v kernel rebuilds mu = lam_mixed + (sum_nu - nu) from them. This turns the
+    per-edge store (E rows) into one store per variable (V rows), and puts the two arrays a c2v
+    tile reads in lane-contiguous order.
     """
     vb = tl.program_id(axis=0)
     bt = tl.program_id(axis=1)
@@ -1043,6 +1170,10 @@ def v2c_and_gamma_vtile_kernel(
         tl.store(hard_dec + bv, (posterior <= 0.0).to(tl.uint8), mask=m2)
     if WRITE_LAM:
         tl.store(lam + bv, lam_mixed, mask=m2)
+    if SUM_NU:
+        soff = j[:, None] * ms + mc[None, :]
+        tl.store(sn_lam + soff, lam_mixed, mask=m2)
+        tl.store(sn_sum + soff, sum_nu, mask=m2)
 
     k = 0
     while k < max_deg:
@@ -1053,14 +1184,15 @@ def v2c_and_gamma_vtile_kernel(
             nu = _nu_from_code(nuc, chk_m1, chk_m2, chk_sp, edge_chk, e, mk, m, ms, mc, dtype_enum)
         else:
             nu = tl.load(nuT + e[:, None] * ms + mc[None, :], mask=m, other=0.0)
-        mu = lam_mixed + (sum_nu - nu)
-        if MU16:
-            # Saturate to the fp16 range: |mu| can grow far beyond 65504 on shots that do
-            # not converge, and an fp16 inf would spread through the graph.
-            mu_sat = tl.minimum(tl.maximum(mu, -60000.0), 60000.0)
-            tl.store(muT + e[:, None] * ms + mc[None, :], mu_sat.to(tl.float16), mask=m)
-        else:
-            tl.store(muT + e[:, None] * ms + mc[None, :], mu, mask=m)
+        if not SUM_NU:
+            mu = lam_mixed + (sum_nu - nu)
+            if MU16:
+                # Saturate to the fp16 range: |mu| can grow far beyond 65504 on shots that do
+                # not converge, and an fp16 inf would spread through the graph.
+                mu_sat = tl.minimum(tl.maximum(mu, -60000.0), 60000.0)
+                tl.store(muT + e[:, None] * ms + mc[None, :], mu_sat.to(tl.float16), mask=m)
+            else:
+                tl.store(muT + e[:, None] * ms + mc[None, :], mu, mask=m)
         if SPARSE_PAR:
             # Each variable with hard decision 1 flips the parity of its checks.
             cidx = tl.load(edge_chk + e, mask=mk, other=0)

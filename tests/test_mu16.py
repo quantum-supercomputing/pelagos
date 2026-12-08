@@ -84,8 +84,12 @@ def test_mu16_validation() -> None:
 
 
 def test_mu16_messages_stay_finite() -> None:
-    """With fp16 mu storage no stored message becomes inf or NaN, even when fp32 mu exceeds 65504."""
-    dec, H, p = _decoder(mu_dtype="float16")
+    """With fp16 mu storage no stored message becomes inf or NaN, even when fp32 mu exceeds 65504.
+
+    sum_nu=False, so the messages are stored in muT (with sum_nu they are rebuilt, with the
+    same saturation, and test_sum_nu checks those outputs against this path).
+    """
+    dec, H, p = _decoder(mu_dtype="float16", sum_nu=False)
     syn = _syndromes(H, p, 512, seed=2)
     dec.decode(syn)
     mu = dec._device_tensors_per_gpu[dec.device_ids[0]][512]["muT"]

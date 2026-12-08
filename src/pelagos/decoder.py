@@ -34,6 +34,7 @@ from .kernels import (
     parity_from_hard_compact_kernel,
     parity_from_hard_compact_with_zero_kernel,
     init_messages_with_priors_EB_kernel,
+    init_sum_nu_state_kernel,
     c2v_min_sum_btile_kernel,
     v2c_and_gamma_btile_kernel,
     v2c_and_gamma_vtile_kernel,
@@ -167,6 +168,7 @@ class RelayBPDecoder:
         recompact_frac: float = 0.0,
         parity: str = "gather",
         mu_dtype: str = "same",
+        sum_nu: Optional[bool] = None,
         overlap_select: bool = False,
         refill: Optional[bool] = None,
         refill_slots: Optional[int] = None,
@@ -263,6 +265,13 @@ class RelayBPDecoder:
                 min(2048, the int32 limit 2**31 // E), rounded down to a multiple of 64 so a
                 64-lane tile of a message row is two whole 128-byte lines.
             refill_interval: Iterations between slot-refill steps when refill=True (>= 1).
+            sum_nu: Keep the variable-to-check messages implicit: the v2c kernel stores the
+                per-variable mixed belief and nu sum in a [V, B] variable-major layout instead
+                of the per-edge muT rows, and the c2v kernel rebuilds mu from them. The
+                arithmetic and its order are unchanged, so results are bitwise equal; it
+                removes the [E, B] muT store and turns the muT read into two lane-contiguous
+                gathers. None (default) turns it on with v2c_kernel="vtile" and off with
+                "btile"; True requires v2c_kernel="vtile"; False keeps the muT rows.
 
         Raises:
             ValueError: If unconverged_correction is not one of UNCONVERGED_CORRECTIONS, or
@@ -313,6 +322,9 @@ class RelayBPDecoder:
         if v2c_kernel not in ("btile", "vtile"):
             raise ValueError(f"v2c_kernel must be 'btile' or 'vtile' (got {v2c_kernel!r})")
         self._v2c_kernel = v2c_kernel
+        if sum_nu is True and v2c_kernel != "vtile":
+            raise ValueError("sum_nu=True requires v2c_kernel='vtile'")
+        self._sum_nu = v2c_kernel == "vtile" if sum_nu is None else bool(sum_nu)
         if unconverged_correction not in UNCONVERGED_CORRECTIONS:
             raise ValueError(
                 f"unconverged_correction must be one of {UNCONVERGED_CORRECTIONS} "
@@ -699,6 +711,8 @@ class RelayBPDecoder:
             c2v_key["c2v_msg"] = "code"
         if self._mu16:
             c2v_key["mu_dtype"] = "float16"
+        if self._sum_nu:
+            c2v_key["sum_nu"] = True
 
         def _c2v_grid_fn(cfg):
             bt = int(cfg.get("BTILE", self.cfg.btile))
@@ -725,6 +739,7 @@ class RelayBPDecoder:
                 S=self._msg_stride(B, B_active),
                 MSG_SLOT=self._msg_slot,
                 **self._code_kwargs(tensors, graph, with_edge_chk=False),
+                **self._c2v_sum_nu_kwargs(tensors, graph),
                 C=self.C,
                 E=self.E,
                 alpha=alpha,
@@ -757,40 +772,46 @@ class RelayBPDecoder:
             bt = int(cfg.get("BTILE", self.cfg.btile))
             return (self.V, (B_active + bt - 1) // bt)
 
-        saved = self._get_tuned_meta(
-            kernel_name="v2c_and_gamma_btile_kernel",
-            problem_key=v2c_key,
-            build_cfgs_fn=build_v2c_btile_configs,
-            kernel=v2c_and_gamma_btile_kernel,
-            grid=(self.V, 1),
-            args=(
-                tensors["nuT"],
-                tensors["muT"],
-                graph.var_ptr,
-                graph.var_edges,
-                tensors["lambda_"],
-                log_prior_ratios,
-                tensors["gamma"],
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                active_idx,
-                tensors["active"],
-            ),
-            meta_base=dict(
-                B=B,
-                B_active=B_active,
-                S=self._msg_stride(B, B_active),
-                MSG_SLOT=self._msg_slot,
-                V=self.V,
-                E=self.E,
-                WRITE_HARD=True,
-                WRITE_LAM=False,
-                dtype_enum=self._dtype_enum,
-            ),
-            number=20,
-            grid_fn=_v2c_grid_fn,
-            log_name=f"v2c_and_gamma_btile_kernel[gpu={gpu_idx}]",
-        )
+        if self._sum_nu:
+            # sum_nu implies v2c_kernel="vtile", which never launches the btile v2c kernel
+            # (its config only sizes a grid the vtile path replaces). Tuning it would write
+            # the [E, B] muT rows, which sum_nu does not allocate.
+            saved = {}
+        else:
+            saved = self._get_tuned_meta(
+                kernel_name="v2c_and_gamma_btile_kernel",
+                problem_key=v2c_key,
+                build_cfgs_fn=build_v2c_btile_configs,
+                kernel=v2c_and_gamma_btile_kernel,
+                grid=(self.V, 1),
+                args=(
+                    tensors["nuT"],
+                    tensors["muT"],
+                    graph.var_ptr,
+                    graph.var_edges,
+                    tensors["lambda_"],
+                    log_prior_ratios,
+                    tensors["gamma"],
+                    tensors["posterior_ratios"],
+                    tensors["hard_dec"],
+                    active_idx,
+                    tensors["active"],
+                ),
+                meta_base=dict(
+                    B=B,
+                    B_active=B_active,
+                    S=self._msg_stride(B, B_active),
+                    MSG_SLOT=self._msg_slot,
+                    V=self.V,
+                    E=self.E,
+                    WRITE_HARD=True,
+                    WRITE_LAM=False,
+                    dtype_enum=self._dtype_enum,
+                ),
+                number=20,
+                grid_fn=_v2c_grid_fn,
+                log_name=f"v2c_and_gamma_btile_kernel[gpu={gpu_idx}]",
+            )
         self._rc_v2c_btile = int(saved.get("BTILE", self.cfg.btile))
         # Fixed, not tuned: see autotune.V2C_BTILE_BLOCK_SIZE.
         self._rc_v2c_block = V2C_BTILE_BLOCK_SIZE
@@ -805,6 +826,8 @@ class RelayBPDecoder:
                 vt_key["c2v_msg"] = "code"
             if self._mu16:
                 vt_key["mu_dtype"] = "float16"
+            if self._sum_nu:
+                vt_key["sum_nu"] = True
 
             def _v2c_vt_grid_fn(cfg):
                 vb = int(cfg["VBLOCK"])
@@ -836,6 +859,7 @@ class RelayBPDecoder:
                     S=self._msg_stride(B, B_active),
                     MSG_SLOT=self._msg_slot,
                     **self._code_kwargs(tensors, graph, with_edge_chk=True),
+                    **self._sum_nu_kwargs(tensors),
                     V=self.V,
                     E=self.E,
                     WRITE_HARD=True,
@@ -1005,9 +1029,34 @@ class RelayBPDecoder:
         n = int(old_pos.numel())
         s_old = self._msg_stride(B, n_old)
         s_new = self._msg_stride(B, n_new)
+        if self._sum_nu:
+            from .refill import _move_state_columns
+
+            for t, rows in self._sum_nu_state(tensors):
+                _move_state_columns(t, rows, s_old, s_new, old_pos, None, n)
+            return
         flat = tensors["muT"].view(-1)
         moved = flat[: self.E * s_old].view(self.E, s_old).index_select(1, old_pos)
         flat[: self.E * s_new].view(self.E, s_new)[:, :n].copy_(moved)
+
+    def _sum_nu_state(self, tensors: Dict) -> List[Tuple[torch.Tensor, int]]:
+        """The buffers holding carried message state under SUM_NU, with their row counts.
+
+        These take the place of muT: the per-variable mixed belief and nu sum, plus the
+        per-edge messages the c2v kernel rebuilds mu from (the previous check-to-variable
+        message, or in code mode the code and its per-check data).
+        """
+        parts = [(tensors["sn_lam"], self.V), (tensors["sn_sum"], self.V)]
+        if self._c2v_code:
+            parts += [
+                (tensors["nuc"], self.E),
+                (tensors["chk_m1"], self.C),
+                (tensors["chk_m2"], self.C),
+                (tensors["chk_sp"], self.C),
+            ]
+        else:
+            parts.append((tensors["nuT"], self.E))
+        return parts
 
     def _code_kwargs(self, tensors: Dict, graph: "CSRGraph", with_edge_chk: bool) -> Dict:
         """Extra kernel arguments for c2v_msg="code", mu_dtype and parity ({} when all off).
@@ -1032,6 +1081,21 @@ class RelayBPDecoder:
         }
         if with_edge_chk:
             kw["edge_chk"] = graph.edge_chk
+        return kw
+
+    def _sum_nu_kwargs(self, tensors: Dict) -> Dict[str, Any]:
+        """Extra kernel arguments of the SUM_NU layout ({} when it is off)."""
+        if not self._sum_nu:
+            return {}
+        return {"SUM_NU": True, "sn_lam": tensors["sn_lam"], "sn_sum": tensors["sn_sum"]}
+
+    def _c2v_sum_nu_kwargs(self, tensors: Dict, graph: "CSRGraph") -> Dict[str, Any]:
+        """SUM_NU arguments of the c2v kernel: the per-edge variable and, in code mode, check."""
+        kw = self._sum_nu_kwargs(tensors)
+        if kw:
+            kw["edge_var"] = graph.edge_var
+            if self._c2v_code:
+                kw["edge_chk"] = graph.edge_chk
         return kw
 
     def _msg_stride(self, B: int, B_active: int) -> int:
@@ -1093,6 +1157,7 @@ class RelayBPDecoder:
                 S=self._msg_stride(B, T),
                 MSG_SLOT=self._msg_slot,
                 **self._code_kwargs(tensors, graph, with_edge_chk=False),
+                **self._c2v_sum_nu_kwargs(tensors, graph),
                 C=self.C,
                 E=self.E,
                 alpha=alpha,
@@ -1132,6 +1197,7 @@ class RelayBPDecoder:
                 **({"msg_layout": "slot"} if self._msg_slot else {}),
                 **({"c2v_msg": "code"} if self._c2v_code else {}),
                 **({"mu_dtype": "float16"} if self._mu16 else {}),
+                **({"sum_nu": True} if self._sum_nu else {}),
             },
             build_cfgs_fn=build_v2c_vtile_configs,
             kernel=v2c_and_gamma_vtile_kernel,
@@ -1155,6 +1221,7 @@ class RelayBPDecoder:
                 S=self._msg_stride(B, T),
                 MSG_SLOT=self._msg_slot,
                 **self._code_kwargs(tensors, graph, with_edge_chk=True),
+                **self._sum_nu_kwargs(tensors),
                 V=self.V,
                 E=self.E,
                 WRITE_HARD=True,
@@ -1295,11 +1362,21 @@ class RelayBPDecoder:
             "arrival_counter": torch.zeros(1, dtype=torch.int32, device=device_str),
             "in_leg": torch.zeros(1, dtype=torch.uint8, device=device_str),
         }
-        # Messages - use unified dtype
+        # Messages - use unified dtype. With sum_nu no kernel reads or writes muT (the c2v
+        # kernel rebuilds mu from sn_lam and sn_sum), so it is a one-element placeholder for
+        # the kernel argument instead of an [E, B] buffer.
+        mu_shape = (1,) if self._sum_nu else (self.E, B)
         tensors["muT"] = torch.zeros(
-            self.E, B, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
+            *mu_shape, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
         )
         tensors["nuT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
+        if self._sum_nu:
+            acc = torch.float64 if self.dtype == torch.float64 else torch.float32
+            # Per (variable, lane) mixed belief (lam_mixed) and nu sum, the pair the c2v kernel
+            # rebuilds mu = lam_mixed + (sum_nu - nu) from. Variable-major [V, B] so a c2v lane
+            # tile reads it contiguously; the lane stride is S, as for the [E, B] messages.
+            tensors["sn_lam"] = torch.zeros(self.V, B, dtype=acc, device=device_str)
+            tensors["sn_sum"] = torch.zeros(self.V, B, dtype=acc, device=device_str)
         if self._sparse_par:
             tensors["par"] = torch.zeros(B, self.C, dtype=torch.int32, device=device_str)
         if self._c2v_code:
@@ -1339,6 +1416,9 @@ class RelayBPDecoder:
         # These MUST be reset as they contain state from previous decode calls
         tensors["muT"].zero_()
         tensors["nuT"].zero_()
+        if self._sum_nu:
+            tensors["sn_lam"].zero_()
+            tensors["sn_sum"].zero_()
 
         # Reset beliefs that are used in first iteration BEFORE being overwritten
         # posterior_ratios is used in gamma mixing in the first iteration, so must be clean
@@ -1504,9 +1584,98 @@ class RelayBPDecoder:
             S=self._msg_stride(B, B_active),
             MSG_SLOT=self._msg_slot,
             **self._code_kwargs(tensors, graph, with_edge_chk=False),
+            **self._c2v_sum_nu_kwargs(tensors, graph),
             num_warps=c2v_warps,
             num_stages=c2v_stages,
         )
+
+    def _init_sum_nu_state(
+        self,
+        tensors: Dict,
+        B: int,
+        active_idx: Optional[torch.Tensor],
+        B_active: Optional[int],
+        prior_arg: torch.Tensor,
+        pos_offset: int,
+        list_len: Optional[int],
+        prior_batched: bool,
+        use_active: bool,
+    ) -> None:
+        """Initialize the SUM_NU state for the lanes an init step covers.
+
+        Sets sn_lam = priors and sn_sum = 0 for those lanes, and zeroes the messages the c2v
+        kernel rebuilds mu with: nuT in full-message mode, the per-edge code and the check
+        magnitudes/parity in code mode (code 0 selects m1 with a positive parity sign, so
+        nu = 0). Positions are 0 .. n-1 of the layout when pos_offset is 0, and
+        pos_offset .. pos_offset + n - 1 otherwise.
+        """
+        n = B_active if use_active else B
+        if use_active:
+            stride = self._msg_stride(B, B_active if list_len is None else list_len)
+        else:
+            stride = B
+        # pos_offset shifts the slot layout only (lane layout indexes by lane id).
+        off = pos_offset if (use_active and self._msg_slot) else 0
+        sn_lam = tensors["sn_lam"]
+        sn_sum = tensors["sn_sum"]
+        if off:
+            sn_lam = sn_lam.view(-1)[off:]
+            sn_sum = sn_sum.view(-1)[off:]
+        if use_active:
+            idx = active_idx
+        else:
+            idx = torch.zeros(1, dtype=torch.int32, device=sn_lam.device)
+        total = self.V * n
+        block = 1024
+        init_sum_nu_state_kernel[((total + block - 1) // block,)](
+            sn_lam,
+            sn_sum,
+            prior_arg,
+            self.V,
+            B,
+            idx,
+            n,
+            use_active=use_active,
+            BLOCK=block,
+            PRIOR_BATCHED=prior_batched,
+            S=stride,
+            MSG_SLOT=self._msg_slot,
+            num_warps=1,
+            num_stages=1,
+        )
+        if not self._c2v_code:
+            bufs = ((tensors["nuT"], self.E),)
+        else:
+            bufs = (
+                (tensors["nuc"], self.E),
+                (tensors["chk_m1"], self.C),
+                (tensors["chk_sp"], self.C),
+            )
+        # Slot layout: the lanes of this init step are the contiguous positions 0 .. n-1 of the
+        # (offset) layout. Lane layout: they are the lane indices active_idx[pos].
+        lanes = None
+        if not self._msg_slot:
+            device = sn_lam.device
+            lanes = (
+                active_idx.to(torch.long)
+                if use_active
+                else torch.arange(n, device=device, dtype=torch.long)
+            )
+        for t, rows in bufs:
+            if off == 0:
+                dest = t.view(-1)[: rows * stride].view(rows, stride)
+                if lanes is None:
+                    dest[:, :n].zero_()
+                else:
+                    dest.index_fill_(1, lanes, 0)
+                continue
+            # Row e of the slot layout lives at off + e * stride, so with pos_offset the last
+            # row's tail reaches past rows * stride while still inside the buffer (off + n <= B):
+            # zero the rows before it as one 2-D view and the last row as a flat span.
+            flat = t.view(-1)[off:]
+            start = (rows - 1) * stride
+            flat[:start].view(rows - 1, stride)[:, :n].zero_()
+            flat[start : start + n].zero_()
 
     def _launch_init_messages_with_priors_EB(
         self,
@@ -1521,6 +1690,7 @@ class RelayBPDecoder:
         prior_batched: bool = False,
         pos_offset: int = 0,
         list_len: Optional[int] = None,
+        tensors: Optional[Dict] = None,
     ) -> None:
         """Launch the initialization kernel: nu=zero, mu=priors (Rust-compatible).
 
@@ -1544,6 +1714,8 @@ class RelayBPDecoder:
                 Ignored with lane layout. Requires B_active < B when non-zero.
             list_len: Length of the active list that sets the slot-layout stride (defaults
                 to B_active).
+            tensors: Device tensors dictionary (required with sum_nu=True, which initializes the
+                per-variable arrays instead of the [E, B] messages).
         """
         if graph is None:
             graph = self.graphs[gpu_idx]
@@ -1563,6 +1735,24 @@ class RelayBPDecoder:
             and (B_active < B)
             and (B_active > 0)
         )
+
+        if self._sum_nu:
+            # The [E, B] messages are implicit: initialize the per-variable arrays the c2v
+            # kernel rebuilds mu from, and zero the messages it rebuilds them with.
+            if tensors is None:
+                raise ValueError("sum_nu=True requires the tensors dictionary")
+            self._init_sum_nu_state(
+                tensors,
+                B,
+                active_idx,
+                B_active,
+                prior_arg,
+                pos_offset,
+                list_len,
+                prior_batched,
+                use_active,
+            )
+            return
 
         if use_active:
             # Active lanes path: use hardcoded config for now (will add autotuning later)
@@ -1725,6 +1915,7 @@ class RelayBPDecoder:
                 S=self._msg_stride(B, B_active),
                 MSG_SLOT=self._msg_slot,
                 **self._code_kwargs(tensors, graph, with_edge_chk=True),
+                **self._sum_nu_kwargs(tensors),
                 num_warps=vwarps,
                 num_stages=vstages,
             )
@@ -2450,6 +2641,7 @@ class RelayBPDecoder:
             log_prior_ratios=log_prior_ratios,
             gpu_idx=gpu_idx,
             prior_batched=prior_batched,
+            tensors=tensors,
         )
         # Delta-trick: initialize L to current marginals (lam_mixed + sum(nu)) for this phase
         # by running one standard V2C pass, then copying posterior_ratios -> L.
@@ -2495,6 +2687,7 @@ class RelayBPDecoder:
                     log_prior_ratios=log_prior_ratios,
                     gpu_idx=gpu_idx,
                     prior_batched=prior_batched,
+                    tensors=tensors,
                 )
 
         # Store in_leg as Python variable to avoid .item() calls in hot loop
@@ -2661,6 +2854,7 @@ class RelayBPDecoder:
                 log_prior_ratios=log_prior_ratios,
                 gpu_idx=gpu_idx,
                 prior_batched=prior_batched,
+                tensors=tensors,
             )
 
             # Reset per-set valid flags so only one success can be counted in this set

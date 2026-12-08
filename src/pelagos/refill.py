@@ -162,6 +162,7 @@ def _init_state(ctx: _Ctx) -> Tuple[torch.Tensor, int]:
         graph=ctx.graph,
         log_prior_ratios=lpr,
         gpu_idx=ctx.gpu_idx,
+        tensors=tensors,
     )
     if B == 1:
         active_idx = torch.tensor([0], dtype=torch.int32, device=device)
@@ -295,6 +296,38 @@ def _to_device(parts: Tuple[np.ndarray, ...], device: torch.device) -> Tuple[tor
     return tuple(torch.split(flat, sizes))
 
 
+def _move_state_columns(
+    t: torch.Tensor,
+    rows: int,
+    s_old: int,
+    s_new: int,
+    src: torch.Tensor,
+    dst,
+    count: int,
+) -> None:
+    """Move columns ``src`` of a ``[rows, s_old]`` flat layout to ``dst`` of ``[rows, s_new]``.
+
+    Used to carry the state the SUM_NU layout keeps in place of muT: the per-variable mixed
+    belief and nu sum, and in code mode the per-edge code with its check data.
+
+    Args:
+        t: Row-major buffer of at least ``rows * s_old`` elements.
+        rows: Row count.
+        s_old: Source row stride.
+        s_new: Destination row stride.
+        src: [n] int64 source positions.
+        dst: [n] int64 destination positions, or None for positions 0 .. count - 1.
+        count: Number of positions written when ``dst`` is None.
+    """
+    flat = t.view(-1)
+    moved = flat[: rows * s_old].view(rows, s_old).index_select(1, src)
+    dest = flat[: rows * s_new].view(rows, s_new)
+    if dst is None:
+        dest[:, :count].copy_(moved)
+    else:
+        dest.index_copy_(1, dst, moved)
+
+
 def _move_columns(ctx: _Ctx, src: torch.Tensor, dst: torch.Tensor, stride: int) -> None:
     """Copy the slot-layout muT columns at positions ``src`` to positions ``dst``.
 
@@ -304,6 +337,12 @@ def _move_columns(ctx: _Ctx, src: torch.Tensor, dst: torch.Tensor, stride: int) 
         dst: [n] int64 device destination positions.
         stride: Row stride of the message layout.
     """
+    n = int(src.numel())
+    if ctx.dec._sum_nu:
+        # The carried message state is per variable (and, in code mode, the per-edge code).
+        for t, rows in ctx.dec._sum_nu_state(ctx.tensors):
+            _move_state_columns(t, rows, stride, stride, src, dst, n)
+        return
     n, E = int(src.numel()), int(ctx.dec.E)
     block = 256 if n > 64 else 64
     rows = 256 // block
@@ -538,6 +577,7 @@ def _boundary_step(
             gpu_idx=ctx.gpu_idx,
             pos_offset=n_keep,
             list_len=n_new,
+            tensors=tensors,
         )
     rem_h = np.where(start_h, np.where(load_h, pre_len, leg_len), len_h - t_h)
     return new_idx, new_list_h, n_new, min(R, int(rem_h[new_list_h].max()))
