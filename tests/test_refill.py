@@ -83,7 +83,6 @@ def _decoder(**overrides: Any) -> Any:
 # --- option validation --------------------------------------------------------------------
 
 CONSTRUCTOR_REJECTS = [
-    ("fast_max_unconverged_pct", {"fast_max_unconverged_pct": 0.5}),
     ("gamma_draw", {"gamma_draw": "per_row"}),
     ("algo", {"algo": "plain"}),
     ("device", {"device": [0, 0]}),
@@ -250,9 +249,7 @@ def _ref_chunks(N: int, S: int, p_val: float = 0.03, **kw: Any) -> dict[str, Any
     dec = _decoder(refill=False, error_priors=p, **kw)
     parts = []
     for a in range(0, N, S):
-        out = {k: v.clone() for k, v in dec.decode(syn[a : a + S]).items()}
-        out["unconverged_indices"] = out["unconverged_indices"] + a
-        parts.append(out)
+        parts.append({k: v.clone() for k, v in dec.decode(syn[a : a + S]).items()})
     return {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
 
 
@@ -320,17 +317,6 @@ def test_refill_two_calls() -> None:
     dec = _decoder(refill=True, refill_slots=16, refill_interval=8, error_priors=p, **PLAIN)
     first = {k: v.clone() for k, v in dec.decode(syn).items()}
     assert_bit_identical(first, dec.decode(syn))
-
-
-def test_refill_unconverged_indices() -> None:
-    """unconverged_indices are the shots with fewer than stop_nconv solutions, ascending."""
-    kw = {**PLAIN, **BEST, "num_sets": 2, "set_max_iter": 3}
-    out = _refill_slots(53, 16, 8, **kw)
-    assert_bit_identical(_ref_chunks(53, 16, **kw), out)
-    expected = torch.where(out["found_count"] < kw["stop_nconv"])[0].to(torch.int32)
-    assert expected.numel() > 0
-    assert out["unconverged_indices"].dtype == torch.int32
-    assert torch.equal(out["unconverged_indices"], expected)
 
 
 @pytest.mark.parametrize(

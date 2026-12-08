@@ -635,9 +635,6 @@ def decode_refill(
                 ctx, state, active_idx, list_h, B_active
             )
         out = ctx.out
-        out["unconverged_indices"] = torch.where(out["found_count"] < dec.stop_nconv)[0].to(
-            torch.int32
-        )
         steps = ctx.stats["boundary_steps"]
         dec.last_refill_stats = {
             "boundary_steps": float(steps),

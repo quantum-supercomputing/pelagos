@@ -158,9 +158,6 @@ class RelayBPDecoder:
         alpha_iteration_scaling_factor: Optional[float] = 1.0,
         explicit_gammas: Optional[np.ndarray] = None,
         gamma_dist_interval_by_error: Optional[np.ndarray] = None,
-        fast_max_unconverged_pct: Optional[
-            float
-        ] = None,  # Optional early exit threshold: stop when unconverged percentage <= this value (0.0-1.0)
         unconverged_correction: str = "first_leg",
         v2c_kernel: str = "vtile",
         tail_max_active: int = 64,
@@ -207,17 +204,10 @@ class RelayBPDecoder:
             explicit_gammas: optional np.ndarray of shape (K, V) providing per-leg, per-variable
                 memory strengths γ. Relay leg l (0-based) uses row ((l + 1) % K), the row Rust
                 uses for set l + 1. When provided, uniform γ sampling is disabled.
-            fast_max_unconverged_pct: Optional early exit threshold (0.0-1.0) for difficult case collection.
-                If set, decoder stops when the percentage of unconverged syndromes drops to this threshold
-                or below (e.g., 0.1 = stop when <=10% unconverged) and returns unconverged indices.
-                If None, runs full num_sets relay legs. Default: None.
-                When using for difficult case collection, collect unconverged_indices across batches
-                and process them separately at the end with full num_sets.
             unconverged_correction: Correction returned for a lane with no valid solution in
                 any leg. "first_leg" (default, as in the Rust reference) returns the hard
                 decision at the end of the pre-iter leg, or of relay leg 1 when pre_iter is 0.
-                "last_leg" returns the hard decision at the end of the last leg that ran,
-                including a leg after which fast_max_unconverged_pct stops the decode.
+                "last_leg" returns the hard decision at the end of the last leg that ran.
 
             v2c_kernel: Variable-to-check kernel. "vtile" (default) runs VBLOCK variables per
                 program; "btile" runs one variable per program. Both give bitwise equal
@@ -264,8 +254,8 @@ class RelayBPDecoder:
                 the next shot in a slot as soon as its shot finishes. Requires
                 algo="relay", pre_iter >= 1, one GPU,
                 gamma_draw="broadcast", a constant or absent
-                normalized_min_sum_alpha, overlap_select=False, recompact_frac=0 and
-                fast_max_unconverged_pct=None. decode then rejects init_posterior,
+                normalized_min_sum_alpha, overlap_select=False and recompact_frac=0.
+                decode then rejects init_posterior,
                 init_gamma, skip_relay_legs, pre_iter_override, return_last_posterior and
                 prior_llr. Per-shot outputs are bitwise equal to refill=False.
                 Default False.
@@ -351,12 +341,6 @@ class RelayBPDecoder:
         self.gamma0 = gamma0
         self.gamma_dist_interval = gamma_dist_interval
         self.stop_nconv = stop_nconv
-        self.fast_max_unconverged_pct = fast_max_unconverged_pct
-        if fast_max_unconverged_pct is not None:
-            if not (0.0 <= fast_max_unconverged_pct <= 1.0):
-                raise ValueError(
-                    f"fast_max_unconverged_pct must be between 0.0 and 1.0, got {fast_max_unconverged_pct}"
-                )
         self.normalized_min_sum_alpha = normalized_min_sum_alpha
         self.offset_min_sum_beta = offset_min_sum_beta
 
@@ -501,10 +485,8 @@ class RelayBPDecoder:
         self.refill_interval = int(refill_interval)
         self.last_refill_stats: Dict[str, float] = {}
         if refill is True:
-            self._validate_refill_options(fast_max_unconverged_pct)
-        self.refill = refill is True or (
-            refill is None and not self._refill_unsupported(fast_max_unconverged_pct)
-        )
+            self._validate_refill_options()
+        self.refill = refill is True or (refill is None and not self._refill_unsupported())
 
         # Performance configuration (fallback values, overridden by autotuning)
         self.cfg = PerfCfg(
@@ -1958,9 +1940,6 @@ class RelayBPDecoder:
                 - "valid_mask": [B] bool, True where found_count >= stop_nconv
                 - "iterations": [B] iteration counts
                 - "found_count": [B] int32 tensor of number of valid solutions found per lane
-                - "unconverged_indices": [U] int32 tensor of batch indices that didn't converge
-                  (found_count < stop_nconv). Empty tensor if all converged or fast_max_unconverged_pct=None.
-                  Only non-empty when fast_max_unconverged_pct is set and early exit occurred.
                 - "last_posterior" (optional): [B, V] cloned posterior at end of decode.
         """
         B = syndromes.shape[0]
@@ -2062,23 +2041,18 @@ class RelayBPDecoder:
             # Multi-GPU path: split batch and process in parallel
             batch_splits = self._split_batch(B, self.num_gpus)
             results = self._decode_parallel(batch_splits, syndromes)
-            return self._gather_results(results, B, batch_splits)
+            return self._gather_results(results)
 
-    def _validate_refill_options(self, fast_max_unconverged_pct: Optional[float]) -> None:
+    def _validate_refill_options(self) -> None:
         """Check that the constructor options are supported with refill=True.
 
-        Args:
-            fast_max_unconverged_pct: The constructor value of fast_max_unconverged_pct.
-
         Raises:
-            ValueError: If fast_max_unconverged_pct is not None, gamma_draw is not "broadcast",
-                algo is not "relay", more than one GPU is used,
+            ValueError: If gamma_draw is not "broadcast", algo is not "relay", more than one GPU is used,
                 normalized_min_sum_alpha is 0 (alpha schedule), recompact_frac > 0, overlap_select is set, pre_iter < 1,
                 set_max_iter < 1 with num_sets > 0, refill_slots < 1 or refill_interval < 1.
                 The message names the option.
         """
         checks = [
-            ("fast_max_unconverged_pct", fast_max_unconverged_pct is not None),
             ("gamma_draw", self.gamma_draw != "broadcast"),
             ("algo", self.algo != "relay"),
             ("device", self.num_gpus > 1),
@@ -2093,10 +2067,10 @@ class RelayBPDecoder:
         for name in [n for n, bad in checks if bad]:
             raise ValueError(f"refill=True does not support this value of {name}")
 
-    def _refill_unsupported(self, fast_max_unconverged_pct: Optional[float]) -> List[str]:
+    def _refill_unsupported(self) -> List[str]:
         """Return the constructor options that rule out refill (empty when it is supported)."""
         try:
-            self._validate_refill_options(fast_max_unconverged_pct)
+            self._validate_refill_options()
         except ValueError as err:
             return [str(err)]
         return []
@@ -2198,15 +2172,11 @@ class RelayBPDecoder:
     def _gather_results(
         self,
         results: List[Dict[str, torch.Tensor]],
-        B: int,
-        batch_splits: List[Tuple[int, int]],
     ) -> Dict[str, torch.Tensor]:
         """Gather results from all GPUs and concatenate.
 
         Args:
             results: List of result dictionaries from each GPU
-            B: Total batch size
-            batch_splits: List of (start, end) tuples for each GPU (for unconverged index adjustment)
 
         Returns:
             Concatenated result dictionary
@@ -2220,34 +2190,20 @@ class RelayBPDecoder:
             "valid_mask": [],
             "iterations": [],
             "found_count": [],
-            "unconverged_indices": [],
         }
 
-        for gpu_idx, result in enumerate(results):
+        for result in results:
             if result is not None:
                 gathered["errors"].append(result["errors"].to(target_device))
                 gathered["weights"].append(result["weights"].to(target_device))
                 gathered["valid_mask"].append(result["valid_mask"].to(target_device))
                 gathered["iterations"].append(result["iterations"].to(target_device))
                 gathered["found_count"].append(result["found_count"].to(target_device))
-                # Adjust unconverged indices to global batch coordinates
-                if "unconverged_indices" in result and len(result["unconverged_indices"]) > 0:
-                    start, _ = batch_splits[gpu_idx]
-                    local_indices = result["unconverged_indices"].to(target_device)
-                    global_indices = start + local_indices
-                    gathered["unconverged_indices"].append(global_indices)
-
 
         # Concatenate on target device
         # Handle case where all results might be None (shouldn't happen, but be safe)
         if not gathered["errors"]:
             raise RuntimeError("No valid results from any GPU. All decode threads may have failed.")
-
-        # Concatenate unconverged indices if any
-        if gathered["unconverged_indices"]:
-            unconverged = torch.cat(gathered["unconverged_indices"], dim=0)
-        else:
-            unconverged = torch.tensor([], dtype=torch.int32, device=target_device)
 
         out = {
             "errors": torch.cat(gathered["errors"], dim=0),
@@ -2255,7 +2211,6 @@ class RelayBPDecoder:
             "valid_mask": torch.cat(gathered["valid_mask"], dim=0),
             "iterations": torch.cat(gathered["iterations"], dim=0),
             "found_count": torch.cat(gathered["found_count"], dim=0),
-            "unconverged_indices": unconverged,
         }
 
         return out
@@ -2412,55 +2367,6 @@ class RelayBPDecoder:
             return tensors["first_leg_hard_dec"]
         return tensors["hard_dec"]
 
-    def _check_fast_max_unconverged_pct(
-        self, tensors: Dict, B: int, leg_count: int = -1
-    ) -> Optional[Dict[str, torch.Tensor]]:
-        """Check if early exit threshold is met and return results if so.
-
-        Args:
-            tensors: Device tensors dictionary
-            B: Batch size
-            leg_count: Current leg count (for debugging/logging, -1 if unknown)
-
-        Returns:
-            Result dictionary if early exit threshold met, None otherwise
-        """
-        if self.fast_max_unconverged_pct is None:
-            return None
-
-        unconverged_count = (tensors["found_count"] < self.stop_nconv).sum().item()
-        unconverged_pct = unconverged_count / B if B > 0 else 0.0
-        # Only exit early if the percentage of unconverged cases is < threshold
-        # AND at least some cases have converged (unconverged_pct < 1.0)
-        # This ensures we don't exit when all cases are still unconverged
-        if unconverged_pct < self.fast_max_unconverged_pct and unconverged_pct < 1.0:
-            # Early exit: compute unconverged indices and return
-            unconverged_mask = tensors["found_count"] < self.stop_nconv
-            unconverged_idx = torch.where(unconverged_mask)[0]
-            has_solution = torch.isfinite(tensors["best_weights"])
-            fallback_errors = torch.where(
-                has_solution.view(-1, 1),
-                tensors["best_errors"],
-                self._unconverged_hard_dec(tensors),
-            )
-            errors = bitpack_errors(fallback_errors) if self.bitpack_output else fallback_errors
-            # Compute iterations for all lanes (converged lanes use first_iter, unconverged use iter_counter)
-            # Note: Unconverged lanes have partial iterations from early exit, but they will be filtered out
-            # by the caller and reprocessed with full iterations in the difficult batch.
-            iters = torch.where(
-                tensors["first_iter"] >= 0, tensors["first_iter"], tensors["iter_counter"]
-            )
-            result = {
-                "errors": errors,
-                "weights": tensors["best_weights"],
-                "valid_mask": tensors["found_count"] >= self.stop_nconv,
-                "iterations": iters,
-                "found_count": tensors["found_count"].to(torch.int32),
-                "unconverged_indices": unconverged_idx.to(torch.int32),
-            }
-            return result
-        return None
-
     def _decode_loop_single_gpu(
         self,
         syndromes: torch.Tensor,
@@ -2491,7 +2397,7 @@ class RelayBPDecoder:
             return_last_posterior: see ``decode``. Validated by caller.
 
         Returns:
-            Result dictionary with errors, weights, valid_mask, iterations, unconverged_indices
+            Result dictionary with errors, weights, valid_mask, iterations and found_count
         """
         B = syndromes.shape[0]
         device_str = f"{self.device_type}:{self.device_ids[gpu_idx]}"
@@ -2594,9 +2500,6 @@ class RelayBPDecoder:
         # Store in_leg as Python variable to avoid .item() calls in hot loop
         in_leg_python = True  # We're in pre-iter phase
 
-        # Track leg count (pre_iter counts as leg 0, relay legs as 1..num_sets)
-        leg_count = 0
-
         # Resolve all autotuning configs once
         self._resolve_configs(B, tensors, graph, gpu_idx)
 
@@ -2675,29 +2578,16 @@ class RelayBPDecoder:
                 tensors["first_iter"],
                 tensors["iter_counter"].expand_as(tensors["first_iter"]),
             )
-            # Compute unconverged indices (should be empty if all done)
-            unconverged_mask = tensors["found_count"] < self.stop_nconv
-            unconverged_idx = torch.where(unconverged_mask)[0].to(torch.int32)
             result = {
                 "errors": errors,
                 "weights": tensors["best_weights"],
                 "valid_mask": tensors["found_count"] >= self.stop_nconv,
                 "iterations": iters,
                 "found_count": tensors["found_count"].to(torch.int32),
-                "unconverged_indices": unconverged_idx,
             }
             if return_last_posterior:
                 result["last_posterior"] = tensors["posterior_ratios"].detach().clone()
             return result
-
-        # Track leg count (pre-iter is leg 0, relay legs are 1..num_sets)
-        leg_count = 0  # Pre-iter is leg 0
-
-        # Check fast_max_unconverged_pct early exit after pre-iter (leg_count = 0)
-        # Some syndromes may converge during pre-iter, so we should check here too
-        early_exit_result = self._check_fast_max_unconverged_pct(tensors, B, leg_count=0)
-        if early_exit_result is not None:
-            return early_exit_result
 
         unfreeze_finished_lanes_kernel[(B,)](
             tensors["active"],
@@ -2708,8 +2598,6 @@ class RelayBPDecoder:
         # Relay legs (R times)
         in_leg_python = True
         for leg in range(self.num_sets):
-            # Increment leg count (relay legs are 1..num_sets)
-            leg_count = leg + 1
             tensors["in_leg"].fill_(1)
             tensors["sought_solutions"] = tensors["found_count"] + 1
 
@@ -2827,17 +2715,6 @@ class RelayBPDecoder:
             if tensors["all_done_flag"].item():
                 break
 
-            # Check fast_max_unconverged_pct early exit after completing this relay leg (leg_count = leg + 1)
-            # We check at leg boundaries (after final parity check) rather than every iteration because:
-            # 1. A "leg" is a logical unit (pre_iter phase or a relay leg), matching the threshold semantics
-            # 2. Less overhead: check once per leg vs once per iteration (set_max_iter can be 60+)
-            # 3. Percentage-based threshold adapts to batch convergence behavior
-            early_exit_result = self._check_fast_max_unconverged_pct(
-                tensors, B, leg_count=leg_count
-            )
-            if early_exit_result is not None:
-                return early_exit_result
-
             unfreeze_finished_lanes_kernel[(B,)](
                 tensors["active"],
                 tensors["found_count"],
@@ -2862,19 +2739,12 @@ class RelayBPDecoder:
             tensors["first_iter"] >= 0, tensors["first_iter"], tensors["iter_counter"]
         )
 
-        # Compute unconverged indices (found_count < stop_nconv)
-        # If fast_max_unconverged_pct was set, this will be non-empty for early exits
-        # If fast_max_unconverged_pct was None, this will be empty (all ran to completion)
-        unconverged_mask = tensors["found_count"] < self.stop_nconv
-        unconverged_idx = torch.where(unconverged_mask)[0].to(torch.int32)
-
         result = {
             "errors": errors,
             "weights": tensors["best_weights"],
             "valid_mask": tensors["found_count"] >= self.stop_nconv,
             "iterations": iters,
             "found_count": tensors["found_count"].to(torch.int32),
-            "unconverged_indices": unconverged_idx,
         }
         if return_last_posterior:
             result["last_posterior"] = tensors["posterior_ratios"].detach().clone()
