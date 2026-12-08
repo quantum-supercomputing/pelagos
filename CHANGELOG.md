@@ -113,7 +113,8 @@ All notable changes to Pelagos are documented in this file. The format is based 
   `1..B` and multi-GPU decoder settings, and launches on the decoder's GPU. `throughput` rejects
   `n_batches < 1`, no longer fails when `CUDA_VISIBLE_DEVICES` is unset on device 1 or later,
   no longer counts its own process as foreign under a PID namespace (`gpu_busy` was always true
-  in containers), and passes the real observables matrix to the Rust runner.
+  in containers), establishes its CUDA context before the first busy check so a process already
+  on the GPU is seen there too, and passes the real observables matrix to the Rust runner.
   `compare_statistical` rejects inputs of different lengths and handles iteration means of zero
   or with no converged shots explicitly.
 

@@ -112,7 +112,8 @@ class BenchResult:
         tune_cache_changed: True when the run wrote the autotune cache.
         gpu_name: GPU name, or "cpu:<cores>" for the Rust mode.
         gpu_util_at_start: GPU utilisation (%) before the decoder was built.
-        gpu_mem_used_mb_at_start: GPU memory used (MiB) before the decoder was built.
+        gpu_mem_used_mb_at_start: GPU memory used (MiB) before the decoder was built, including
+            this process's own CUDA context.
         gpu_busy: True when utilisation was > 5% at start, another process used the GPU at
             start or end, or the state could not be read.
         git_free_code_hash: sha256 of the pelagos package sources (top-level modules).
@@ -198,6 +199,10 @@ def _nvidia_smi(visible: str, *query: str) -> str:
 def _gpu_state() -> tuple[str, int, int, int]:
     dev = torch.cuda.current_device()
     name = torch.cuda.get_device_name(dev)
+    # current_device() only runs torch's lazy init, which creates no context that nvidia-smi
+    # reports as a compute app. Synchronising does, and reserves no allocator memory, so the
+    # "one listed app is ours" rule below also holds at the check before the decoder is built.
+    torch.cuda.synchronize(dev)
     try:
         # nvidia-smi numbers GPUs physically; map the torch index through CUDA_VISIBLE_DEVICES
         # when it covers this device, else use the index itself.
@@ -206,8 +211,9 @@ def _gpu_state() -> tuple[str, int, int, int]:
         out = _nvidia_smi(visible, "--query-gpu=utilization.gpu,memory.used")
         util, mem = (int(x) for x in out.strip().split(","))
         pids = [int(p) for p in _nvidia_smi(visible, "--query-compute-apps=pid").split() if p.strip().isdigit()]
-        # This process holds a CUDA context by now. In a PID namespace (containers) nvidia-smi
-        # reports host PIDs, so our own PID never matches; count one listed app as ours then.
+        # This process holds a CUDA context (forced above), so one of the listed apps is ours.
+        # In a PID namespace (containers) nvidia-smi reports host PIDs, so our own PID never
+        # matches; count one listed app as ours then.
         foreign = len(pids) - 1 if os.getpid() in pids else max(len(pids) - 1, 0)
     except (OSError, subprocess.SubprocessError, ValueError):
         util, mem, foreign = -1, -1, -1

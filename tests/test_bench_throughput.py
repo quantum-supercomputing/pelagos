@@ -221,6 +221,7 @@ def test_gpu_state_handles_unset_visible_devices_and_pid_namespaces(monkeypatch,
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(tp.torch.cuda, "current_device", lambda: 1)
     monkeypatch.setattr(tp.torch.cuda, "get_device_name", lambda dev: "fake")
+    monkeypatch.setattr(tp.torch.cuda, "synchronize", lambda *a, **kw: None)
     seen = []
 
     def fake_smi(visible, *query):
@@ -232,3 +233,44 @@ def test_gpu_state_handles_unset_visible_devices_and_pid_namespaces(monkeypatch,
     monkeypatch.setattr(tp, "_nvidia_smi", fake_smi)
     name, util, mem, foreign = tp._gpu_state()
     assert seen[0] == "1" and (util, mem) == (0, 10) and foreign == 0
+
+
+_FOREIGN_PROBE = """
+from pelagos.bench.throughput import _gpu_state
+
+print(_gpu_state()[3])
+"""
+
+
+def test_foreign_process_is_seen_at_the_first_check() -> None:
+    """A process on the GPU is counted even by a check that runs before any own allocation."""
+    # Review of #23: the first check runs before the decoder is built. torch's lazy init creates
+    # no context that nvidia-smi lists, so subtracting one for "our own" app hid the only listed
+    # app -- the foreign one. This test is the foreign process; the child does the first check.
+    import os
+    import subprocess
+    import sys
+
+    from pelagos.bench.throughput import _gpu_state
+
+    if _gpu_state()[3] < 0:
+        pytest.skip("nvidia-smi is not available")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(__file__).resolve().parent.parent / "src"), env.get("PYTHONPATH", "")]
+    )
+    hold = torch.empty(2**28, dtype=torch.uint8, device="cuda")
+    torch.cuda.synchronize()
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _FOREIGN_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env=env,
+        )
+    finally:
+        del hold
+        torch.cuda.empty_cache()
+    assert done.returncode == 0, done.stderr
+    assert int(done.stdout.strip().splitlines()[-1]) >= 1
