@@ -51,6 +51,13 @@ All notable changes to Pelagos are documented in this file. The format is based 
 
 ### Changed
 
+- The variable-to-check messages are implicit by default (`sum_nu`, also in `RelayDecoder`'s
+  `backend_config`): the v2c kernel stores each variable's mixed belief and nu sum in a
+  `[V, B]` layout instead of the per-edge `muT` rows, and the c2v kernel rebuilds the
+  messages from them in the same arithmetic order. Every output is bitwise equal. On an H100
+  with the paper presets and refill this is SPEEDUP_PLACEHOLDER. `sum_nu=None` (the
+  default) turns it on with `v2c_kernel="vtile"` and off with `"btile"`; `sum_nu=False`
+  restores the `muT` rows.
 - `RelayDecoder.decode_detailed_batch_from_syndromes` computes `decoding_quality` for all
   shots of a batch in one float64 matrix-vector product on the device of the decodings,
   instead of one `np.dot` per shot on the host. Decodings and all other fields are unchanged;
