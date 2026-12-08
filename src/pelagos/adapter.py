@@ -87,7 +87,6 @@ class DecodeResult:
         converged: Whether the lane converged according to Relay-BP stopping rule
         error_detected: Whether a logical error was detected (from observables mismatch)
         observables: Predicted observable values
-        unconverged_indices: Optional batch-level array of indices for unconverged syndromes.
         found_count: Number of valid solutions found for the shot (0..stop_nconv). Set by the
             detailed-batch methods of RelayDecoder.
     """
@@ -110,7 +109,6 @@ class DecodeResult:
     converged: bool = False
     error_detected: bool = False
     observables: np.ndarray = None  # type: ignore[assignment]
-    unconverged_indices: Optional[np.ndarray] = None
     found_count: Optional[int] = None
 
 
@@ -142,7 +140,7 @@ class RelayDecoder:
             - ``msl_config``: Min-sum configuration dict (error_priors, alpha, gamma0, ...)
             - ``relay_config``: Relay-BP configuration dict
             - ``data_type``: decoder numeric type ("float", "float32", "int", ...)
-            - ``backend_config``: Triton backend-specific knobs (dtype, device, fast_max_unconverged_pct, ...)
+            - ``backend_config``: Triton backend-specific knobs (dtype, device, v2c_kernel, ...)
         """
         if msl_config is None or relay_config is None:
             raise ValueError("msl_config and relay_config must be provided to Triton RelayDecoder")
@@ -202,7 +200,6 @@ class RelayDecoder:
             # If device is a single integer, treat it as a single GPU ID [device]
             # (not "auto-detect device GPUs" which would fail for device=0)
             device = [device]
-        fast_max_unconverged_pct = backend_config.get("fast_max_unconverged_pct", None)
         bitpack_output = bool(backend_config.get("bitpack_output", False))
 
         # Algorithm mode: "relay" (default) or "plain"
@@ -254,7 +251,6 @@ class RelayDecoder:
             alpha_iteration_scaling_factor=float(alpha_iteration_scaling_factor),
             explicit_gammas=explicit_gammas,
             gamma_dist_interval_by_error=gamma_dist_interval_by_error,
-            fast_max_unconverged_pct=fast_max_unconverged_pct,
             unconverged_correction=unconverged_correction,
             **process_options,
             v2c_kernel=str(backend_config.get("v2c_kernel", "vtile")),
@@ -286,8 +282,7 @@ class RelayDecoder:
         """Single seam: dispatch to the Triton decoder.
 
         Returns a result dict with the keys consumed by the rest of the
-        adapter (errors, iterations, found_count, valid_mask,
-        unconverged_indices).
+        adapter (errors, iterations, found_count, valid_mask).
         """
         return self._dec.decode(S_torch)
 
@@ -316,7 +311,6 @@ class RelayDecoder:
 
         Returns:
             Dict containing decoding results with relay_bp interface compatibility.
-            If fast_max_unconverged_pct is set in decoder, also includes "unconverged_indices" key.
         """
         # Triton decoder expects batched input; wrap single syndrome as batch of size 1.
         # Keep on CPU. decode() handles GPU placement.
@@ -339,9 +333,6 @@ class RelayDecoder:
             "iterations": iters,
             "selected_idx": 0,
         }
-        # Include unconverged_indices if present (when fast_max_unconverged_pct is set)
-        if "unconverged_indices" in out:
-            result["unconverged_indices"] = out["unconverged_indices"].cpu().numpy()
         return result
 
     def decode_detailed(self, detectors: np.ndarray | torch.Tensor):
@@ -368,7 +359,6 @@ class RelayDecoder:
             converged=converged,
             error_detected=not converged,
             observables=bits,
-            unconverged_indices=result.get("unconverged_indices"),
         )
 
     def decode_batch(self, detectors: np.ndarray | torch.Tensor, return_iterations=False):
@@ -380,7 +370,6 @@ class RelayDecoder:
 
         Returns:
             Batch of decoded error vectors as numpy array.
-            If fast_max_unconverged_pct is set in decoder, returns tuple (errors, unconverged_indices).
             If return_iterations is True, the per-shot iteration array is appended.
         """
         # Keep on CPU. decode() handles GPU placement.
@@ -392,8 +381,6 @@ class RelayDecoder:
         out = self._dec.decode(detectors)
         errors = out["errors"].to(torch.int8).cpu().numpy()
         result = [errors]
-        if self._dec.fast_max_unconverged_pct is not None and "unconverged_indices" in out:
-            result.append(out["unconverged_indices"].cpu().numpy())
         if return_iterations:
             iters_t = out.get("iterations")
             if iters_t is None:
@@ -434,7 +421,6 @@ class RelayDecoder:
 
         Returns:
             List of DecodeResult objects with detailed decoding information.
-            If fast_max_unconverged_pct is set in decoder, returns tuple (results, unconverged_indices).
         """
         # Keep on CPU. decode() handles GPU placement.
         if isinstance(detectors, np.ndarray):
@@ -443,11 +429,6 @@ class RelayDecoder:
             detectors = detectors.to(dtype=torch.uint8)
 
         out = self._dec.decode(detectors)
-
-        # Extract unconverged_indices if available
-        unconverged_indices = None
-        if self._dec.fast_max_unconverged_pct is not None and "unconverged_indices" in out:
-            unconverged_indices = out["unconverged_indices"].cpu().numpy()
 
         # Use found_count > 0 for success (at least one valid solution found).
         B = detectors.shape[0]
@@ -473,7 +454,6 @@ class RelayDecoder:
                     converged=success,
                     error_detected=not success,
                     observables=bits_np,
-                    unconverged_indices=unconverged_indices,
                     found_count=int(found_count[i]),
                 )
             )
@@ -507,12 +487,6 @@ class RelayDecoder:
         found_count = out["found_count"].cpu().numpy()
         success_mask = found_count > 0
 
-        # Also get unconverged_indices for compatibility (used by fast_max_unconverged_pct feature)
-        unconverged_indices_gpu = out.get("unconverged_indices", None)
-        unconverged_indices_np = None
-        if unconverged_indices_gpu is not None and unconverged_indices_gpu.numel() > 0:
-            unconverged_indices_np = unconverged_indices_gpu.cpu().numpy()
-
         # Transfer decoded errors to CPU and recompute quality
         all_bits = errors.cpu().numpy()  # (B, V) int8
         all_iters = iters.cpu().numpy()
@@ -532,7 +506,6 @@ class RelayDecoder:
                 converged=success,
                 error_detected=not success,
                 observables=bits_np,
-                unconverged_indices=unconverged_indices_np,
                 found_count=int(found_count[i]),
             )
             results.append(result)
@@ -601,8 +574,6 @@ class ObservableDecoderRunner:
 
         Returns:
             List of DecodeResult objects containing detailed decoding statistics.
-            If fast_max_unconverged_pct is set and unconverged cases exist, the list will have an
-            'unconverged_indices' attribute containing the indices of unconverged syndromes.
         """
         # Use new methods to avoid code duplication
         gpu_result = self._decode_gpu_only(errors)
@@ -680,7 +651,6 @@ class ObservableDecoderRunner:
             ),
         ).to(torch.int32)
         found_count_gpu = out["found_count"].to(torch.int32)
-        unconverged_indices_gpu = out.get("unconverged_indices", None)
 
         # Single batched transfer (all tensors transferred together)
         bits = errors_gpu.cpu().numpy()
@@ -689,13 +659,6 @@ class ObservableDecoderRunner:
 
         # Use found_count > 0 for success (at least one valid solution found).
         success_mask = found_count > 0
-
-        unconverged_indices = None
-        if (
-            self.decoder._dec.fast_max_unconverged_pct is not None
-            and unconverged_indices_gpu is not None
-        ):
-            unconverged_indices = unconverged_indices_gpu.cpu().numpy()
 
         pred_obs = self._mul_mod2(self._obs, bits.T).T
 
@@ -727,7 +690,6 @@ class ObservableDecoderRunner:
                     converged=success,
                     error_detected=err_det,
                     observables=obs,
-                    unconverged_indices=unconverged_indices,
                 )
             )
 
@@ -816,12 +778,10 @@ class ObservableDecoderRunner:
         # Gamma-scaled LLRs for quality computation
         wj_np = self.decoder.log_prior_ratios()  # (N,) float64
 
-        # Process each batch (unconverged_indices handled per batch since they're batch-local)
+        # Process each batch
         results = []
         batch_start = 0
-        for batch_idx, (gpu_result, errors, true_obs) in enumerate(
-            zip(chunk_gpu_results, chunk_errors_list, chunk_true_obs_list)
-        ):
+        for errors, true_obs in zip(chunk_errors_list, chunk_true_obs_list):
             B = errors.shape[0]
             batch_end = batch_start + B
 
@@ -832,13 +792,6 @@ class ObservableDecoderRunner:
 
             # Use found_count > 0 for success (at least one valid solution found).
             success_mask = found_count > 0
-
-            # Handle unconverged_indices for this batch (small, transfer separately)
-            unconverged_indices = None
-            if self.decoder._dec.fast_max_unconverged_pct is not None:
-                uidx_gpu = gpu_result["out"].get("unconverged_indices", None)
-                if uidx_gpu is not None and len(uidx_gpu) > 0:
-                    unconverged_indices = uidx_gpu.cpu().numpy()
 
             pred_obs = self._mul_mod2(self._obs, bits.T).T
 
@@ -869,7 +822,6 @@ class ObservableDecoderRunner:
                         converged=success,
                         error_detected=err_det,
                         observables=obs,
-                        unconverged_indices=unconverged_indices,
                     )
                 )
 

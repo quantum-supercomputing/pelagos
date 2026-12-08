@@ -96,25 +96,6 @@ def test_unconverged_shots_match_rust():
     np.testing.assert_array_equal(full["errors"][both_never], rust_e[both_never])
 
 
-def test_early_exit_unconverged_shot_returns_leg0_hard_decision():
-    """The fast_max_unconverged_pct exit after relay leg 1 returns the leg-0 decoding too.
-
-    The threshold lies between the unconverged fraction after leg 0 and after leg 1,
-    so the check after leg 0 does not exit and the check after leg 1 does.
-    """
-    H = _problem()
-    syn = _syn(512, H.shape[0])
-    leg0 = _decode(H, syn, num_sets=0)
-    leg1 = _decode(H, syn, num_sets=1)
-    u0, u1 = float((leg0["found_count"] == 0).mean()), float((leg1["found_count"] == 0).mean())
-    assert u1 < u0, "leg 1 solved no extra shot; the threshold cannot separate the two checks"
-    full = _decode(H, syn, num_sets=3, fast_max_unconverged_pct=(u0 + u1) / 2)
-    assert len(full["unconverged_indices"]) > 0, "early exit did not trigger"
-    never = full["found_count"] == 0
-    assert never.sum() > 0, "fixture produced no shot without a solution"
-    np.testing.assert_array_equal(full["errors"][never], leg0["errors"][never])
-
-
 def test_pre_iter_zero_returns_relay_leg1_hard_decision():
     """pre_iter=0: a shot with found_count == 0 returns the hard decision after relay leg 1.
 
@@ -160,27 +141,6 @@ def test_last_leg_unconverged_shot_returns_final_hard_decision():
     never = full["found_count"] == 0
     assert never.sum() > 0, "fixture produced no shot without a solution"
     np.testing.assert_array_equal(full["errors"][never], final_hard[never])
-    assert (full["errors"][never] != leg0["errors"][never]).any(axis=1).any()
-
-
-def test_last_leg_early_exit_returns_leg1_hard_decision():
-    """last_leg with the fast_max_unconverged_pct exit after relay leg 1.
-
-    The reference is a num_sets=1 decode with last_leg and no early exit: its
-    unconverged rows are the hard decisions at the end of relay leg 1.
-    """
-    H = _problem()
-    syn = _syn(512, H.shape[0])
-    leg0 = _decode(H, syn, num_sets=0)
-    leg1 = _decode(H, syn, num_sets=1, unconverged_correction="last_leg")
-    u0, u1 = float((leg0["found_count"] == 0).mean()), float((leg1["found_count"] == 0).mean())
-    assert u1 < u0, "leg 1 solved no extra shot; the threshold cannot separate the two checks"
-    full = _decode(H, syn, num_sets=3,
-                   fast_max_unconverged_pct=(u0 + u1) / 2, unconverged_correction="last_leg")
-    assert len(full["unconverged_indices"]) > 0, "early exit did not trigger"
-    never = full["found_count"] == 0
-    assert never.sum() > 0, "fixture produced no shot without a solution"
-    np.testing.assert_array_equal(full["errors"][never], leg1["errors"][never])
     assert (full["errors"][never] != leg0["errors"][never]).any(axis=1).any()
 
 

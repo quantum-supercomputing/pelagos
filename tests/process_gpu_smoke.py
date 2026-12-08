@@ -55,9 +55,8 @@ def reference(args):
         results = []
         for start, end in split_batch(len(syndromes), args.gpus):
             result = decoder.decode(torch.from_numpy(np.ascontiguousarray(syndromes[start:end])))
-            results.append((start, {k: v.detach().cpu().numpy() for k, v in result.items()}))
-        combined = {key: np.concatenate([value[key] + start if key == "unconverged_indices" else value[key]
-                                        for start, value in results]) for key in results[0][1]}
+            results.append({k: v.detach().cpu().numpy() for k, v in result.items()})
+        combined = {key: np.concatenate([value[key] for value in results]) for key in results[0]}
         np.savez(args.output / f"{args.case}-g{args.gpus}-r{repeat}.npz", **combined)
 
 

@@ -323,15 +323,6 @@ def parse_args():
         default=None,
         help="(plain) Normalized min-sum alpha; None for standard",
     )
-    parser.add_argument(
-        "--fast-max-unconverged-pct",
-        type=float,
-        default=None,
-        help="Optional early exit threshold (0.0-1.0) for difficult case collection. If set, decoder stops when "
-        "unconverged percentage <= this value (e.g., 0.1 = stop when <=10%% unconverged) and returns unconverged indices. "
-        "If None, runs full num_sets relay legs. Default: None. "
-        "Useful for collecting difficult cases across batches and processing them separately at the end.",
-    )
 
     # Execution parameters
     parser.add_argument(
@@ -472,7 +463,6 @@ def run_bp_experiment_core(
     stop_nconv=1,
     explicit_gammas=None,  # Optional numpy array of shape (K, V) or file path
     gamma_dist_interval_by_error=None,  # Optional numpy array or file path for (V, 2) per-variable gamma intervals
-    fast_max_unconverged_pct=None,  # Optional early exit threshold (0.0-1.0): stop when unconverged percentage <= this value
     # Plain params
     alpha=None,
     # Common
@@ -605,13 +595,6 @@ def run_bp_experiment_core(
         log.debug(
             "Interpretation: measurement ancillas are reused across rounds; per-cycle detector count approximates the distinct ancilla indices."
         )
-
-    # Check if fast_max_unconverged_pct is supported for this backend
-    if fast_max_unconverged_pct is not None and backend == "rust":
-        log.warning(
-            f"fast_max_unconverged_pct is not supported with Rust backend. Continuing without fast_max_unconverged_pct functionality."
-        )
-        fast_max_unconverged_pct = None
 
     # Create check matrices and initialize reproducibility hasher
     check_matrices = CheckMatrices.from_dem(dem)
@@ -823,8 +806,6 @@ def run_bp_experiment_core(
                 "device": device_spec,
                 "algo": "relay",
             }
-            if fast_max_unconverged_pct is not None:
-                backend_config["fast_max_unconverged_pct"] = fast_max_unconverged_pct
 
             decoder = TritonRelayDecoder(
                 check_matrices.check_matrix,
@@ -1009,7 +990,7 @@ def run_bp_experiment_core(
             pass
 
     # Stats accumulators
-    total_shots = 0  # Actual shots processed (converged in fast pass + difficult batch)
+    total_shots = 0
     total_errors = 0
     bp_iters_all = []
     legs_all = []
@@ -1026,89 +1007,24 @@ def run_bp_experiment_core(
     total_better_decoding_quality_error = 0
     total_worse_decoding_quality_error = 0
 
-
-    # Collect unconverged indices across batches (for fast_max_unconverged_pct difficult case collection)
-    all_unconverged_errors = []  # Store error patterns for unconverged cases
-    all_unconverged_global_indices = []  # Store global indices for tracking
     batch_count = 0
 
-    # Track total samples processed for loop condition (includes all cases, converged and unconverged)
-    total_samples_processed = 0
-
-    # Progressive LER estimation for fast_max_unconverged_pct optimization
-    # Estimate total shots needed based on current LER, updated after each difficult batch
-    estimated_max_shots = max_shots  # Start with original max_shots
-    using_estimated_shots = False  # Track if we're using estimated values
-
-    def update_progressive_ler_estimate(context: str = ""):
-        """Calculate and update progressive LER estimate based on current statistics.
-
-        Args:
-            context: Optional context string for logging (e.g., "first batch", "difficult batch")
-        """
-        nonlocal estimated_max_shots, using_estimated_shots
-        if fast_max_unconverged_pct is not None and total_shots > 0 and total_errors > 0:
-            progressive_ler = total_errors / total_shots
-            # Estimate: if current LER is E/S, to get T errors we need T * S / E shots
-            estimated_total_shots = int(target_errors * total_shots / total_errors)
-            # Cap at original max_shots (never exceed user's limit)
-            estimated_max_shots = min(estimated_total_shots, max_shots)
-            using_estimated_shots = estimated_max_shots < max_shots
-
-            context_str = f"After {context}: " if context else ""
-            log.info(
-                f"[Progressive LER] {context_str}shots={total_shots}, errors={total_errors}, LER={progressive_ler:.6f}"
-            )
-            log.info(
-                f"[Progressive LER] Estimated total shots needed: {estimated_total_shots} (capped at {max_shots} = {estimated_max_shots})"
-            )
-            if using_estimated_shots:
-                log.warning(
-                    f"[Progressive LER] Using ESTIMATED max_shots={estimated_max_shots} instead of requested {max_shots} based on progressive LER"
-                )
-            log.info(f"")
-
-    # First batch optimization: run first batch with full legs (no early exit) to get accurate LER estimate
-    # Then enable fast mode from second batch onwards
-    first_batch_complete = False  # Track if first batch has been processed
-    original_fast_max_unconverged_pct = None  # Store original value
-    if fast_max_unconverged_pct is not None and backend == "triton":
-        # Temporarily disable fast_max_unconverged_pct for first batch (Triton only)
-        original_fast_max_unconverged_pct = observable_decoder.decoder._dec.fast_max_unconverged_pct
-        observable_decoder.decoder._dec.fast_max_unconverged_pct = None
-        log.info(
-            f"[First Batch Optimization] First batch will run with full legs (fast_max_unconverged_pct disabled) to get accurate LER estimate"
-        )
-        log.info(
-            f"[First Batch Optimization] Fast mode (fast_max_unconverged_pct={fast_max_unconverged_pct}) will be enabled from second batch onwards"
-        )
-
-    # Sampling loop with difficult batch processing
-    # Outer loop: continue until we have enough errors or hit max_shots
+    # Sampling loop: continue until we have enough errors or hit max_shots
     sampler = dem.compile_sampler(seed=seed)
     log.info(f"Collecting until {target_errors} errors or {max_shots} shots...")
-    if fast_max_unconverged_pct is not None:
-        log.info(
-            f"[Progressive LER Optimization] Enabled: will estimate total shots needed based on progressive LER after each difficult batch"
-        )
     start_time = time.time()
-
-    # Outer loop: collect batches, process difficult batch when accumulated unconverged >= target_errors, and continue if needed
-    # Use estimated_max_shots if fast_max_unconverged_pct is enabled
-    effective_max_shots = estimated_max_shots if fast_max_unconverged_pct is not None else max_shots
 
     # Chunked processing to reduce inter-batch sync overhead
     CHUNK_SIZE = 1  # Process batches in chunks
 
 
-    while total_errors < target_errors and total_samples_processed < effective_max_shots:
+    while total_errors < target_errors and total_shots < max_shots:
         # Collect chunk of batches on GPU (no CPU sync)
         chunk_gpu_results = []
         chunk_errors_list = []
-        chunk_global_starts = []
 
         for chunk_idx in range(CHUNK_SIZE):
-            if total_errors >= target_errors or total_samples_processed >= effective_max_shots:
+            if total_errors >= target_errors or total_shots >= max_shots:
                 break
             det, obs, errors = sampler.sample(batch, return_errors=True)
             if check_matrices.kept_columns is not None:
@@ -1117,8 +1033,6 @@ def run_bp_experiment_core(
                 # biases, which cancel in the predicted-vs-true comparison (#15).
                 errors = errors[:, check_matrices.kept_columns]
             batch_count += 1
-            global_start = total_samples_processed
-            chunk_global_starts.append(global_start)
 
             # Log progress during collection for large chunks
             if CHUNK_SIZE > 4 and chunk_idx % 4 == 0:
@@ -1149,8 +1063,8 @@ def run_bp_experiment_core(
             )
 
         # Process all batches in chunk
-        for batch_idx, ((result_data, t0_ns, t1_ns), errors, global_start) in enumerate(
-            zip(chunk_gpu_results, chunk_errors_list, chunk_global_starts)
+        for batch_idx, ((result_data, t0_ns, t1_ns), errors) in enumerate(
+            zip(chunk_gpu_results, chunk_errors_list)
         ):
             # Get obs_det (backend-specific processing)
             if backend == "triton":
@@ -1171,132 +1085,31 @@ def run_bp_experiment_core(
                 )
                 hamming_weight_all.append(batch_hamming)
 
-
-            # After first batch, enable fast_max_unconverged_pct if it was originally set
-            # Note: Progressive LER estimate will be calculated after statistics are updated (see below)
-            if (
-                fast_max_unconverged_pct is not None
-                and backend == "triton"
-                and not first_batch_complete
-                and batch_count == 1
-            ):
-                observable_decoder.decoder._dec.fast_max_unconverged_pct = (
-                    original_fast_max_unconverged_pct
-                )
-                first_batch_complete = True
-                log.info(
-                    f"[First Batch Optimization] First batch complete. Fast mode (fast_max_unconverged_pct={fast_max_unconverged_pct}) now enabled"
-                )
-
-            # Check for unconverged_indices (set when fast_max_unconverged_pct is used, same for all items)
-            # Only available for Triton backend; Rust backend doesn't support fast_max_unconverged_pct
-            # CRITICAL: When fast_max_unconverged_pct is set, the decoder ALWAYS returns unconverged_indices
-            # at the end of decode (even if early exit didn't trigger). This contains all cases with found_count < stop_nconv.
-            # We need to collect these and process them in the difficult batch to ensure correct iteration counting.
-            unconverged_indices = None
-            if obs_det and hasattr(obs_det[0], "unconverged_indices"):
-                unconverged_indices_raw = obs_det[0].unconverged_indices
-                # Handle both None and empty array cases
-                if unconverged_indices_raw is not None:
-                    unconverged_indices = (
-                        unconverged_indices_raw if len(unconverged_indices_raw) > 0 else None
-                    )
-                else:
-                    unconverged_indices = None
-            # CRITICAL FIX: When fast_max_unconverged_pct is set, we should always check for unconverged cases.
-            # The decoder returns unconverged_indices at the end of decode regardless of whether early exit happened.
-            # If unconverged_indices is None or empty but fast_max_unconverged_pct is set, verify by checking converged status.
-            # This handles edge cases where unconverged_indices might not be correctly populated.
-            if (
-                fast_max_unconverged_pct is not None
-                and backend == "triton"
-                and first_batch_complete
-                and (unconverged_indices is None or len(unconverged_indices) == 0)
-            ):
-                # Fallback: check converged status directly to find unconverged cases
-                # This ensures we don't miss unconverged cases even if unconverged_indices wasn't populated
-                unconverged_mask = np.array([not r.converged for r in obs_det], dtype=bool)
-                if np.any(unconverged_mask):
-                    unconverged_indices = np.where(unconverged_mask)[0]
-                    log.debug(
-                        f"  Batch {batch_count}: Found {len(unconverged_indices)} unconverged cases via fallback check (fast_max_unconverged_pct is set)"
-                    )
-            if unconverged_indices is not None and len(unconverged_indices) > 0:
-                # Collect unconverged cases for difficult batch processing
-                unconverged_errors = errors[unconverged_indices]
-                all_unconverged_errors.append(unconverged_errors)
-                # Track global indices (for logging/debugging)
-                global_indices = global_start + unconverged_indices
-                all_unconverged_global_indices.extend(global_indices.tolist())
-                accumulated_count = sum(len(e) for e in all_unconverged_errors)
-                log.info(
-                    f"  Batch {batch_count}: {len(unconverged_indices)}/{batch} syndromes did not converge (accumulated: {accumulated_count})"
-                )
-
-                # Create mask to exclude unconverged cases from fast-pass statistics
-                converged_mask = np.ones(len(obs_det), dtype=bool)
-                converged_mask[unconverged_indices] = False
-                obs_det_converged = [obs_det[i] for i in range(len(obs_det)) if converged_mask[i]]
-                errors_converged = errors[converged_mask]
-
-                # Ensure filtering worked correctly
-                if len(obs_det_converged) + len(unconverged_indices) != len(obs_det):
-                    log.error(
-                        f"  Batch {batch_count}: Filtering mismatch! obs_det={len(obs_det)}, "
-                        f"converged={len(obs_det_converged)}, unconverged={len(unconverged_indices)}"
-                    )
-            else:
-                # No unconverged cases, use all results
-                converged_mask = np.ones(len(obs_det), dtype=bool)
-                obs_det_converged = obs_det
-                errors_converged = errors
-
             total_decode_ns += t1_ns - t0_ns
-            # Only count converged shots in fast pass (unconverged will be counted in difficult batch)
-            total_decode_shots += len(obs_det_converged)
+            total_decode_shots += len(obs_det)
 
-            # Hash updates (only for converged cases in fast pass)
-            _hash_update_arr(hasher, errors_converged.astype(np.uint8, copy=False))
+            _hash_update_arr(hasher, errors.astype(np.uint8, copy=False))
             O = check_matrices.observables_matrix.shape[0]
-            pred_obs = np.empty((len(obs_det_converged), O), dtype=np.uint8)
-            for i, r in enumerate(obs_det_converged):
+            pred_obs = np.empty((len(obs_det), O), dtype=np.uint8)
+            for i, r in enumerate(obs_det):
                 pred_obs[i, :] = np.asarray(r.observables, dtype=np.uint8)
             _hash_update_arr(hasher, pred_obs)
 
-            # Stats (only for converged cases in fast pass)
-            # Verify that all cases in obs_det_converged are actually converged
-            if unconverged_indices is not None and len(unconverged_indices) > 0:
-                unconverged_in_converged = [
-                    i for i, r in enumerate(obs_det_converged) if not r.converged
-                ]
-                if unconverged_in_converged:
-                    log.error(
-                        f"Fast pass: Found {len(unconverged_in_converged)} unconverged cases in obs_det_converged! "
-                        f"This indicates a bug in filtering. Filtering them out now."
-                    )
-                    # Double-filter: remove any unconverged cases that slipped through
-                    obs_det_converged = [r for r in obs_det_converged if r.converged]
-                    # Recompute errors_converged to match
-                    converged_indices = [
-                        i for i in range(len(obs_det)) if i not in unconverged_indices
-                    ]
-                    errors_converged = errors[converged_indices]
-
-            iters_arr = np.array([r.iterations for r in obs_det_converged], dtype=float)
+            iters_arr = np.array([r.iterations for r in obs_det], dtype=float)
             iters_i32 = np.fromiter(
-                (r.iterations for r in obs_det_converged),
+                (r.iterations for r in obs_det),
                 dtype=np.int32,
-                count=len(obs_det_converged),
+                count=len(obs_det),
             )
             succ_arr = np.fromiter(
-                (r.converged for r in obs_det_converged),
+                (r.converged for r in obs_det),
                 dtype=np.uint8,
-                count=len(obs_det_converged),
+                count=len(obs_det),
             )
             fail_arr = np.fromiter(
-                (r.error_detected for r in obs_det_converged),
+                (r.error_detected for r in obs_det),
                 dtype=np.uint8,
-                count=len(obs_det_converged),
+                count=len(obs_det),
             )
             _hash_update_arr(hasher, iters_i32)
             _hash_update_arr(hasher, succ_arr)
@@ -1307,20 +1120,18 @@ def run_bp_experiment_core(
                 legs_all.extend(1.0 + np.maximum(0.0, (iters_arr - pre_iter) / set_max_iter))
 
 
-            # Only count errors from converged cases in fast pass for final statistics
-            # Unconverged cases will be counted in the difficult batch (full run result is authoritative)
-            errs = int(sum(r.error_detected for r in obs_det_converged))
-            n = len(obs_det_converged)
-            n_conv = int(sum(r.converged for r in obs_det_converged))
-            n_ok = int(sum((not r.error_detected) and r.converged for r in obs_det_converged))
-            n_bad_but_conv = int(sum(r.error_detected and r.converged for r in obs_det_converged))
+            errs = int(sum(r.error_detected for r in obs_det))
+            n = len(obs_det)
+            n_conv = int(sum(r.converged for r in obs_det))
+            n_ok = int(sum((not r.error_detected) and r.converged for r in obs_det))
+            n_bad_but_conv = int(sum(r.error_detected and r.converged for r in obs_det))
             n_bad_and_nconv = errs - n_bad_but_conv
             n_ok_and_nconv = int(
-                sum((not r.error_detected) and (not r.converged) for r in obs_det_converged)
+                sum((not r.error_detected) and (not r.converged) for r in obs_det)
             )
 
             # Accumulate decoder-internal quality metrics (always populated by from_errors path)
-            for r in obs_det_converged:
+            for r in obs_det:
                 total_unconverged_no_error += r.unconverged_no_error
                 total_unconverged_logical_error += getattr(r, "unconverged_logical_error", 0) or 0
                 total_better_decoding_quality_error += r.better_decoding_quality_error
@@ -1345,257 +1156,19 @@ def run_bp_experiment_core(
                 n_conv,
                 n,
             )
-            total_errors += errs  # For final statistics (only converged in fast pass)
-            # Only count converged shots in fast pass (unconverged will be counted in difficult batch)
-            total_shots += len(obs_det_converged)
-            # Track all samples processed for loop condition (including unconverged that will be reprocessed)
-            total_samples_processed += batch
+            total_errors += errs
+            total_shots += len(obs_det)
             log.info(f"Collected {total_shots} shots, {total_errors} errors (batch errors: {errs})")
 
-            # Calculate progressive LER estimate immediately after first batch completes
-            # This is the key reason for running first batch with full legs - to get early LER estimate
-            # Must be called AFTER total_shots and total_errors are updated
-            # Check batch_count == 1 to ensure we only do this once after the first batch
-            if fast_max_unconverged_pct is not None and batch_count == 1:
-                update_progressive_ler_estimate("first batch")
-
-            # Check if accumulated unconverged cases reach batch_size
-            # When we have >= batch_size cases, process one full batch and keep leftovers
-            # Leftovers will accumulate with new unconverged cases, avoiding padding
-            accumulated_unconverged = sum(len(e) for e in all_unconverged_errors)
-            if fast_max_unconverged_pct is not None and accumulated_unconverged >= batch:
-                log.info(
-                    f"Accumulated {accumulated_unconverged} unconverged cases (>= batch_size {batch}). Processing one difficult batch..."
-                )
-                break  # Exit chunk processing to handle difficult batch
-
-            # Check if we've reached target_errors (converged only) or max_shots
-            # Exit inner loop to process difficult batch before final check
             if total_errors >= target_errors:
-                log.info(
-                    f"Reached target of {target_errors} converged errors. Processing difficult batch before final check..."
-                )
+                log.info(f"Reached target of {target_errors} errors.")
                 break
-
-            # Check against effective_max_shots (estimated if fast_max_unconverged_pct is enabled)
-            effective_max_shots = (
-                estimated_max_shots if fast_max_unconverged_pct is not None else max_shots
-            )
-            if total_samples_processed >= effective_max_shots:
-                if fast_max_unconverged_pct is not None and using_estimated_shots:
-                    log.info(
-                        f"Reached estimated max_shots limit of {effective_max_shots} (based on progressive LER, original was {max_shots}). Processing difficult batch before final check..."
-                    )
-                else:
-                    log.info(
-                        f"Reached max_shots limit of {max_shots}. Processing difficult batch before final check..."
-                    )
+            if total_shots >= max_shots:
+                log.info(f"Reached max_shots limit of {max_shots}.")
                 break
-
-        # Process one difficult batch if we have accumulated >= batch_size cases
-        # Process only one full batch at a time, keep leftovers for next iteration
-        # This avoids padding by accumulating new cases on top of leftovers
-        if fast_max_unconverged_pct is not None and len(all_unconverged_errors) > 0:
-            # Concatenate all unconverged error patterns
-            difficult_errors = np.concatenate(all_unconverged_errors, axis=0)
-            num_difficult = len(difficult_errors)
-
-            # Only process if we have at least batch_size cases
-            if num_difficult >= batch:
-                # Measure time for difficult batch processing
-                difficult_batch_start_ns = time.perf_counter_ns()
-
-                # Temporarily disable fast_max_unconverged_pct on existing decoder for full run
-                temp_fast_max_unconverged_pct = None
-                if backend == "triton":
-                    temp_fast_max_unconverged_pct = (
-                        observable_decoder.decoder._dec.fast_max_unconverged_pct
-                    )
-                    observable_decoder.decoder._dec.fast_max_unconverged_pct = None
-                observable_decoder_full = observable_decoder
-
-                # Process only the first batch_size cases (one full batch)
-                difficult_batch = difficult_errors[:batch]
-                log.info(
-                    f"  Processing difficult batch: {batch} syndromes (full run with num_sets={num_sets})"
-                )
-
-                # Decode difficult batch with full run (exactly batch_size, no padding needed)
-                obs_det_full = (
-                    observable_decoder_full.from_errors_decode_observables_detailed_batch(
-                        difficult_batch.astype(np.uint8), parallel=parallel
-                    )
-                )
-
-                # Process results from difficult batch
-                iters_arr_full = np.array([r.iterations for r in obs_det_full], dtype=float)
-                # Update stats (no hashing for difficult batch)
-                bp_iters_all.extend(iters_arr_full.tolist())
-                if mode == "relay" and set_max_iter > 0:
-                    legs_all.extend(
-                        1.0 + np.maximum(0.0, (iters_arr_full - pre_iter) / set_max_iter)
-                    )
-
-                # Count errors from difficult batch (full run result is authoritative)
-                errs_full = int(sum(r.error_detected for r in obs_det_full))
-                n_conv_full = int(sum(r.converged for r in obs_det_full))
-                total_errors += errs_full
-                total_shots += batch
-                total_decode_shots += batch
-
-                # Accumulate quality metrics from difficult batch
-                for r in obs_det_full:
-                    total_unconverged_no_error += r.unconverged_no_error
-                    total_better_decoding_quality_error += r.better_decoding_quality_error
-                    total_worse_decoding_quality_error += r.worse_decoding_quality_error
-
-                log.info(
-                    f"  Difficult batch complete: {errs_full} errors, {n_conv_full}/{batch} converged"
-                )
-
-                # Keep leftovers for next iteration (accumulate with new unconverged cases)
-                leftovers = difficult_errors[batch:]
-                all_unconverged_errors.clear()
-                all_unconverged_global_indices.clear()
-                if len(leftovers) > 0:
-                    # Store leftovers as a list of arrays (single array in list for consistency)
-                    all_unconverged_errors.append(leftovers)
-                    log.info(f"  Kept {len(leftovers)} leftover cases for next iteration")
-
-                # Restore original fast_max_unconverged_pct
-                if backend == "triton":
-                    observable_decoder.decoder._dec.fast_max_unconverged_pct = (
-                        temp_fast_max_unconverged_pct
-                    )
-
-                # Measure end time and add to total_decode_ns
-                difficult_batch_end_ns = time.perf_counter_ns()
-                total_decode_ns += difficult_batch_end_ns - difficult_batch_start_ns
-
-                # Progressive LER estimation: calculate expected total shots based on current LER
-                # This gives us a better estimate of how many shots we need to reach target_errors
-                update_progressive_ler_estimate("difficult batch")
-
-        # After processing difficult batch (if any), check if we've reached target_errors
-        # If we have, exit outer loop. Otherwise, outer loop will continue if conditions are met.
-        if total_errors >= target_errors:
-            log.info(
-                f"After processing difficult batch: reached target of {target_errors} errors. Done."
-            )
-            break
-        # If we still need more errors and haven't hit effective_max_shots, the outer loop will continue
-
-    # Process any remaining unconverged cases after outer loop exits
-    # Only process if we haven't already reached target_errors (to avoid inflating statistics)
-    # If we exited due to target_errors, leftover cases are not needed for statistics
-    if fast_max_unconverged_pct is not None and len(all_unconverged_errors) > 0:
-        # Check if we've already reached target_errors - if so, skip processing leftovers
-        if total_errors >= target_errors:
-            num_difficult = sum(len(e) for e in all_unconverged_errors)
-            log.info(f"")
-            log.info(
-                f"[Final Difficult Case Collection] Skipping {num_difficult} leftover unconverged cases (already reached target_errors={target_errors})"
-            )
-        else:
-            # Measure time for entire final difficult batch processing (including overhead)
-            final_difficult_batch_start_ns = time.perf_counter_ns()
-
-            # Concatenate all remaining unconverged error patterns
-            difficult_errors = np.concatenate(all_unconverged_errors, axis=0)
-            num_difficult = len(difficult_errors)
-            log.info(f"")
-            log.info(
-                f"[Final Difficult Case Collection] Processing {num_difficult} remaining unconverged syndromes"
-            )
-
-            # Temporarily disable fast_max_unconverged_pct on existing decoder for full run
-            original_fast_max_unconverged_pct = None
-            if backend == "triton":
-                original_fast_max_unconverged_pct = (
-                    observable_decoder.decoder._dec.fast_max_unconverged_pct
-                )
-                observable_decoder.decoder._dec.fast_max_unconverged_pct = None
-            observable_decoder_full = observable_decoder
-
-            # Process in chunks of batch_size (last chunk may need padding)
-            difficult_batch_count = 0
-            final_processed_count = 0
-            for i in range(0, num_difficult, batch):
-                difficult_batch = difficult_errors[i : i + batch]
-                difficult_batch_size = len(difficult_batch)
-                difficult_batch_count += 1
-                final_processed_count += difficult_batch_size
-
-                # Pad to original batch size only if needed (for last batch)
-                needs_padding = difficult_batch_size < batch
-                if needs_padding:
-                    padding_size = batch - difficult_batch_size
-                    dummy_errors = np.zeros(
-                        (padding_size, difficult_batch.shape[1]), dtype=np.uint8
-                    )
-                    difficult_batch_padded = np.concatenate([difficult_batch, dummy_errors], axis=0)
-                    log.info(
-                        f"  Processing final difficult batch {difficult_batch_count}: {difficult_batch_size} syndromes + {padding_size} padding = {batch} total"
-                    )
-                else:
-                    difficult_batch_padded = difficult_batch
-                    log.info(
-                        f"  Processing final difficult batch {difficult_batch_count}: {difficult_batch_size} syndromes"
-                    )
-
-                obs_det_full = (
-                    observable_decoder_full.from_errors_decode_observables_detailed_batch(
-                        difficult_batch_padded.astype(np.uint8), parallel=parallel
-                    )
-                )
-                total_decode_shots += difficult_batch_size
-
-                obs_det_actual = obs_det_full[:difficult_batch_size]
-                iters_arr_full = np.array([r.iterations for r in obs_det_actual], dtype=float)
-                bp_iters_all.extend(iters_arr_full.tolist())
-                if mode == "relay" and set_max_iter > 0:
-                    legs_all.extend(
-                        1.0 + np.maximum(0.0, (iters_arr_full - pre_iter) / set_max_iter)
-                    )
-
-                errs_full = int(sum(r.error_detected for r in obs_det_actual))
-                total_errors += errs_full
-                total_shots += difficult_batch_size
-
-                # Accumulate quality metrics from final difficult batch
-                for r in obs_det_actual:
-                    total_unconverged_no_error += r.unconverged_no_error
-                    total_better_decoding_quality_error += r.better_decoding_quality_error
-                    total_worse_decoding_quality_error += r.worse_decoding_quality_error
-
-                log.info(
-                    f"  Final difficult batch {difficult_batch_count} complete: {errs_full} errors"
-                )
-
-            # Restore original fast_max_unconverged_pct
-            if backend == "triton":
-                observable_decoder.decoder._dec.fast_max_unconverged_pct = (
-                    original_fast_max_unconverged_pct
-                )
-
-            # Measure end time and add to total_decode_ns (includes all overhead)
-            final_difficult_batch_end_ns = time.perf_counter_ns()
-            total_decode_ns += final_difficult_batch_end_ns - final_difficult_batch_start_ns
-
-            # Ensure we processed all remaining unconverged cases
-            log.info(
-                f"[Final Difficult Case Collection] Complete: processed {final_processed_count} cases in {difficult_batch_count} batch(es)"
-            )
-            if final_processed_count != num_difficult:
-                log.error(
-                    f"[Final Difficult Case Collection] MISMATCH: Expected to process {num_difficult} cases but processed {final_processed_count}!"
-                )
-        log.info(f"")
 
     # Debug: Log total shots accumulation for diagnosis
-    log.debug(
-        f"Final total_shots: {total_shots}, total_samples_processed: {total_samples_processed}, batch_count: {batch_count}"
-    )
+    log.debug(f"Final total_shots: {total_shots}, batch_count: {batch_count}")
 
     # Community standard: count unconverged shots as bad trials
     # regardless of whether the decoded observables happened to match.
@@ -1613,38 +1186,8 @@ def run_bp_experiment_core(
     per_round_per_qubit_rate = logical_error_rate / (rounds * max(1, k_guess))
 
     if bp_iters_all:
-        # Verify that we have the correct number of iteration counts
-        if len(bp_iters_all) != total_shots:
-            log.warning(
-                f"Mismatch: bp_iters_all has {len(bp_iters_all)} entries but total_shots is {total_shots}"
-            )
-            # Converged cases from fast pass + unconverged cases from difficult batch should equal total_shots
-            if fast_max_unconverged_pct is not None:
-                log.error(
-                    f"[BUG DETECTED] With fast_max_unconverged_pct={fast_max_unconverged_pct}: "
-                    f"Iteration count mismatch! This suggests unconverged cases may not be counted correctly."
-                )
         avg_bp_iterations = float(np.mean(bp_iters_all))
         avg_legs = float(np.mean(legs_all)) if (mode == "relay" and legs_all) else 0.0
-        # Debug: Log iteration statistics when using fast_max_unconverged_pct
-        if fast_max_unconverged_pct is not None:
-            log.info(
-                f"[fast_max_unconverged_pct={fast_max_unconverged_pct}] Iteration stats: total_shots={total_shots}, "
-                f"bp_iters_all length={len(bp_iters_all)}, avg_iterations={avg_bp_iterations:.2f}, "
-                f"min={min(bp_iters_all):.1f}, max={max(bp_iters_all):.1f}"
-            )
-            if len(bp_iters_all) != total_shots:
-                log.error(
-                    f"[fast_max_unconverged_pct={fast_max_unconverged_pct}] CRITICAL: Iteration count mismatch detected!"
-                )
-            # Warn if we used estimated shots
-            if using_estimated_shots:
-                log.warning(
-                    f"[Progressive LER] Final statistics use ESTIMATED max_shots={estimated_max_shots} (original was {max_shots})"
-                )
-                log.warning(
-                    f"[Progressive LER] Statistics are based on progressive LER estimation and may differ from full run"
-                )
     else:
         avg_bp_iterations = 0.0
         avg_legs = 0.0
@@ -1824,8 +1367,6 @@ def main():
     if args.mode == "relay":
         # Relay-BP parameters
         log.info("Relay-BP Parameters:")
-        if args.fast_max_unconverged_pct is not None:
-            log.info(f"  Fast max unconverged pct (early exit): {args.fast_max_unconverged_pct}")
         log.info(f"  Gamma0: {args.gamma0}")
         log.info(f"  Pre-iterations: {args.pre_iter}")
         log.info(f"  Number of Sets: {args.num_sets}")
@@ -1915,7 +1456,6 @@ def main():
         explicit_gammas=args.explicit_gammas,
         gamma_dist_interval_by_error=args.gamma_dist_by_error,
         stop_nconv=args.stop_nconv,
-        fast_max_unconverged_pct=args.fast_max_unconverged_pct,
         alpha=args.alpha,
         target_errors=args.target_errors,
         batch=args.batch,

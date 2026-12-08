@@ -56,9 +56,8 @@ def test_mu16_buffer_is_fp16_and_outputs_match_layout() -> None:
     syn = _syndromes(H, p, 256, seed=1)
     a, b = ref.decode(syn), dec.decode(syn)
     assert dec._allocate_device_tensors(256, dec.device_ids[0])["muT"].dtype == torch.float16
-    # unconverged_indices has a data-dependent length.
-    ta = {k: v for k, v in a.items() if isinstance(v, torch.Tensor) and k != "unconverged_indices"}
-    tb = {k: v for k, v in b.items() if isinstance(v, torch.Tensor) and k != "unconverged_indices"}
+    ta = {k: v for k, v in a.items() if isinstance(v, torch.Tensor)}
+    tb = {k: v for k, v in b.items() if isinstance(v, torch.Tensor)}
     assert set(ta) == set(tb)
     assert all(ta[k].shape == tb[k].shape and ta[k].dtype == tb[k].dtype for k in ta)
 

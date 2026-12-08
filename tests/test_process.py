@@ -62,7 +62,7 @@ def test_finite_outputs():
         process.validate_payload(dict(good, weights=np.array([1., np.nan])))
 
 
-def test_transport_order_offsets_and_reuse(monkeypatch):
+def test_transport_order_and_reuse(monkeypatch):
     class FakeTensor:
         pass
 
@@ -72,8 +72,7 @@ def test_transport_order_offsets_and_reuse(monkeypatch):
     class Connection:
         def send(self, message):
             shard, _ = message
-            self.payload = {"errors": shard.copy(), "iterations": np.ones(len(shard), dtype=np.int32),
-                            "unconverged_indices": np.array([len(shard) - 1], dtype=np.int32)}
+            self.payload = {"errors": shard.copy(), "iterations": np.ones(len(shard), dtype=np.int32)}
 
         def poll(self, timeout):
             return True
@@ -93,7 +92,6 @@ def test_transport_order_offsets_and_reuse(monkeypatch):
     try:
         first = decoder.decode(syndromes)
         np.testing.assert_array_equal(first["errors"], syndromes)
-        np.testing.assert_array_equal(first["unconverged_indices"], [2, 4])
         second = decoder.decode(1 - syndromes)
         np.testing.assert_array_equal(second["errors"], 1 - syndromes)
         np.testing.assert_array_equal(first["errors"], syndromes)

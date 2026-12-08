@@ -143,7 +143,6 @@ class ProcessRelayBPDecoder:
         self.num_gpus = len(self.device_ids)
         self.pre_iter = ctor["pre_iter"]
         self.num_sets = ctor["num_sets"]
-        self.fast_max_unconverged_pct = ctor["fast_max_unconverged_pct"]
         self.bitpack_output = ctor["bitpack_output"]
         self._shape = ctor["H_csr"].shape
         self._timeout = worker_timeout_s
@@ -231,16 +230,14 @@ class ProcessRelayBPDecoder:
                     continue
                 shared = None if self.bitpack_output else (self._shared.name, self._shared_array.shape, start, end)
                 conn.send((array[start:end].copy(), shared))
-                parts.append((start, conn))
-            results = [(start, self._receive(conn, "ok", deadline)) for start, conn in parts]
-            keys = set(results[0][1])
-            if any(set(result) != keys for _, result in results):
+                parts.append(conn)
+            results = [self._receive(conn, "ok", deadline) for conn in parts]
+            keys = set(results[0])
+            if any(set(result) != keys for result in results):
                 raise RuntimeError("inconsistent worker result keys")
             output = {}
             for key in keys:
-                chunks = [value[key] + start if key == "unconverged_indices" else value[key]
-                          for start, value in results]
-                output[key] = torch.from_numpy(np.concatenate(chunks, axis=0))
+                output[key] = torch.from_numpy(np.concatenate([value[key] for value in results], axis=0))
             if not self.bitpack_output:
                 output["errors"] = torch.from_numpy(self._shared_array.copy())
             return output
