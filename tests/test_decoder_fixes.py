@@ -387,10 +387,10 @@ def gamma_case():
     return H, priors, gammas
 
 
-def _explicit_decoder(H, priors, gammas, stop_nconv: int) -> RelayBPDecoder:
+def _explicit_decoder(H, priors, gammas, stop_nconv: int, **kw) -> RelayBPDecoder:
     return RelayBPDecoder(
         H, priors, pre_iter=10, num_sets=_EG_NUM_SETS, set_max_iter=15, stop_nconv=stop_nconv,
-        gamma0=GAMMA0, device=[0], seed=7, algo="relay", explicit_gammas=gammas,
+        gamma0=GAMMA0, device=[0], seed=7, algo="relay", explicit_gammas=gammas, **kw,
     )
 
 
@@ -408,7 +408,9 @@ def test_each_leg_uses_rust_row(gamma_case, monkeypatch):
         return orig_it(self, t, tensors, *args, **kwargs)
 
     monkeypatch.setattr(dmod.RelayBPDecoder, "_run_bp_iteration", per_iteration)
-    out = _explicit_decoder(H, priors, gammas, stop_nconv=1).decode(S)
+    # The hook watches the batched loop's _run_bp_iteration, which the refill loop does not
+    # call, so this white-box check runs that loop explicitly.
+    out = _explicit_decoder(H, priors, gammas, stop_nconv=1, refill=False).decode(S)
     assert int(out["found_count"][0]) == 0, "the shot must not converge, so every leg runs"
     legs = seen[1:]  # seen[0] is the pre-iteration phase (uniform gamma0)
     assert len(legs) == _EG_NUM_SETS

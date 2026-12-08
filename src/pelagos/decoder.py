@@ -171,8 +171,8 @@ class RelayBPDecoder:
         parity: str = "gather",
         mu_dtype: str = "same",
         overlap_select: bool = False,
-        refill: bool = False,
-        refill_slots: int = 1000,
+        refill: Optional[bool] = None,
+        refill_slots: Optional[int] = None,
         refill_interval: int = 8,
     ):
         """Initialize Relay-BP decoder.
@@ -257,7 +257,10 @@ class RelayBPDecoder:
                 launch the next iteration's c2v kernel before they finish (except before a
                 host read of the all-done flag). v2c waits for the previous freeze. Results
                 are bitwise equal to overlap_select=False.
-            refill: When True, decode keeps a fixed number of shots in flight and starts
+            refill: None (default) uses refill whenever the decoder settings and the
+                decode() call support it and the plain batched loop otherwise; outputs are
+                the same either way. True requires refill (unsupported options raise),
+                False never uses it. When refill is used, decode keeps a fixed number of shots in flight and starts
                 the next shot in a slot as soon as its shot finishes. Requires
                 algo="relay", pre_iter >= 1, one GPU,
                 gamma_draw="broadcast", a constant or absent
@@ -266,7 +269,9 @@ class RelayBPDecoder:
                 init_gamma, skip_relay_legs, pre_iter_override, return_last_posterior and
                 prior_llr. Per-shot outputs are bitwise equal to refill=False.
                 Default False.
-            refill_slots: Number of shots in flight when refill=True (>= 1).
+            refill_slots: Number of shots in flight with refill (>= 1). None (default) picks
+                min(2048, the int32 limit 2**31 // E), rounded down to a multiple of 64 so a
+                64-lane tile of a message row is two whole 128-byte lines.
             refill_interval: Iterations between slot-refill steps when refill=True (>= 1).
 
         Raises:
@@ -488,12 +493,18 @@ class RelayBPDecoder:
             self.wj_per_gpu[gpu_id] = self.wj.to(device_str)
 
 
-        self.refill = bool(refill)
+        self._refill_mode = refill  # None: auto, True: required, False: off
+        if refill_slots is None:
+            cap = (2**31 - 1) // self.E if self.E > 0 else 2048
+            refill_slots = max(64, min(2048, cap) // 64 * 64) if cap >= 64 else max(1, cap)
         self.refill_slots = int(refill_slots)
         self.refill_interval = int(refill_interval)
         self.last_refill_stats: Dict[str, float] = {}
-        if self.refill:
+        if refill is True:
             self._validate_refill_options(fast_max_unconverged_pct)
+        self.refill = refill is True or (
+            refill is None and not self._refill_unsupported(fast_max_unconverged_pct)
+        )
 
         # Performance configuration (fallback values, overridden by autotuning)
         self.cfg = PerfCfg(
@@ -1957,17 +1968,18 @@ class RelayBPDecoder:
         if syndromes.shape[1] != self.C:
             raise ValueError(f"Expected {self.C} syndrome bits, got {syndromes.shape[1]}")
 
-        if self.refill:
-            for name, used in (
-                ("init_posterior", init_posterior is not None),
-                ("init_gamma", init_gamma is not None),
-                ("skip_relay_legs", skip_relay_legs),
-                ("pre_iter_override", pre_iter_override is not None),
-                ("return_last_posterior", return_last_posterior),
-                ("prior_llr", prior_llr is not None),
-            ):
-                if used:
-                    raise ValueError(f"refill=True does not support decode option {name}")
+        refill_call_options = (
+            ("init_posterior", init_posterior is not None),
+            ("init_gamma", init_gamma is not None),
+            ("skip_relay_legs", skip_relay_legs),
+            ("pre_iter_override", pre_iter_override is not None),
+            ("return_last_posterior", return_last_posterior),
+            ("prior_llr", prior_llr is not None),
+        )
+        unsupported_call = [name for name, used in refill_call_options if used]
+        if self.refill and unsupported_call and self._refill_mode is True:
+            raise ValueError(f"refill=True does not support decode option {unsupported_call[0]}")
+        if self.refill and not unsupported_call:
             if B > 0:
                 from .refill import decode_refill
 
@@ -2078,9 +2090,16 @@ class RelayBPDecoder:
             ("refill_slots", self.refill_slots < 1),
             ("refill_interval", self.refill_interval < 1),
         ]
-        for name, bad in checks:
-            if bad:
-                raise ValueError(f"refill=True does not support this value of {name}")
+        for name in [n for n, bad in checks if bad]:
+            raise ValueError(f"refill=True does not support this value of {name}")
+
+    def _refill_unsupported(self, fast_max_unconverged_pct: Optional[float]) -> List[str]:
+        """Return the constructor options that rule out refill (empty when it is supported)."""
+        try:
+            self._validate_refill_options(fast_max_unconverged_pct)
+        except ValueError as err:
+            return [str(err)]
+        return []
 
     def _split_batch(self, B: int, num_gpus: int) -> List[Tuple[int, int]]:
         """Split batch into roughly equal chunks across GPUs.
