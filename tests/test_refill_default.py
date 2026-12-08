@@ -79,3 +79,27 @@ def test_auto_is_off_for_unsupported_constructor_options():
 def test_explicit_refill_slots_are_kept():
     H, p, _ = _problem()
     assert RelayBPDecoder(H_csr=H, error_priors=p, refill_slots=1000, **_KW).refill_slots == 1000
+
+
+def test_relay_decoder_keeps_the_refill_defaults():
+    """RelayDecoder without refill options uses RelayBPDecoder's defaults (auto refill and the
+    derived slot count); explicit values in backend_config are kept."""
+    from pelagos import RelayDecoder
+
+    H, p, _ = _problem()
+
+    def adapter(**backend):
+        return RelayDecoder(
+            H, msl_config={"error_priors": p, "gamma0": 0.125},
+            relay_config={k: v for k, v in _KW.items() if k not in ("algo", "gamma0")},
+            backend_config={"device": [0], "data_type": "float32", **backend},
+        )._dec  # fmt: skip
+
+    direct = RelayBPDecoder(H_csr=H, error_priors=p, **_KW)
+    dec = adapter()
+    assert dec.refill is True
+    assert dec.refill_slots == direct.refill_slots
+    assert adapter(refill=False).refill is False
+    assert adapter(refill_slots=128).refill_slots == 128
+    # Auto refill falls back for an unsupported setting instead of raising.
+    assert adapter(recompact_frac=0.5).refill is False

@@ -97,6 +97,9 @@ All notable changes to Pelagos are documented in this file. The format is based 
 
 ### Fixed
 
+- `RelayDecoder` passed `refill=False` and `refill_slots=1000` to `RelayBPDecoder` when
+  `backend_config` did not set them, so it never used the refill default. Without these keys
+  it now keeps `RelayBPDecoder`'s defaults (`refill=None`, `refill_slots=None`).
 - `CheckMatrices.prune_decided_errors` (and `CheckMatrices.from_dem`, which calls it by
   default) computed `observables_bias` from the detector check matrix, so it equalled
   `syndrome_bias`. It now uses the observables matrix, and both biases are 1-D `uint8`
