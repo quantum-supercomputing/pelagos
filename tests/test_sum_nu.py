@@ -152,15 +152,43 @@ def test_sum_nu_multi_tile_multi_warp(monkeypatch, layout: str, block: int, btil
         assert_bit_identical(a, b)
 
 
-def test_sum_nu_skips_the_mu_store() -> None:
-    """With sum_nu the v2c kernel leaves muT untouched (it stays zero)."""
+@pytest.mark.parametrize("mu_dtype", ["same", "float16"])
+def test_sum_nu_does_not_allocate_mu(mu_dtype: str) -> None:
+    """With sum_nu muT is a one-element placeholder of the message dtype; without, [E, B]."""
     H, p = _code()
-    dec = _decoder(sum_nu=True)
     syn = _syndromes(H, p, 64)
-    dec.decode(syn)
-    tensors = dec._device_tensors_per_gpu[dec.device_ids[0]][64]
-    assert not tensors["muT"].any()
-    assert tensors["sn_lam"].any()
+    dtype = torch.float16 if mu_dtype == "float16" else torch.float32
+    for sum_nu, shape in ((True, (1,)), (False, (H.nnz, 64))):
+        dec = _decoder(sum_nu=sum_nu, mu_dtype=mu_dtype)
+        dec.decode(syn)
+        tensors = dec._device_tensors_per_gpu[dec.device_ids[0]][64]
+        assert tuple(tensors["muT"].shape) == shape
+        assert tensors["muT"].dtype == dtype
+        assert ("sn_lam" in tensors) is sum_nu
+
+
+def test_sum_nu_autotune_keys() -> None:
+    """The c2v and v2c tune keys carry sum_nu, so each mode tunes its own configs."""
+    from pelagos.decoder import RelayBPDecoder
+
+    seen: dict[bool, list[dict[str, Any]]] = {True: [], False: []}
+    tuned = RelayBPDecoder._get_tuned_meta
+
+    def record(self, *, kernel_name: str, problem_key: dict[str, Any], **kw: Any):
+        if kernel_name in ("c2v_min_sum_btile_kernel", "v2c_and_gamma_vtile_kernel"):
+            seen[self._sum_nu].append(problem_key)
+        return tuned(self, kernel_name=kernel_name, problem_key=problem_key, **kw)
+
+    H, p = _code()
+    syn = _syndromes(H, p, 128)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(RelayBPDecoder, "_get_tuned_meta", record)
+        for sum_nu in (True, False):
+            _decoder(sum_nu=sum_nu).decode(syn)
+    # main and tail configs of both kernels
+    assert len(seen[True]) == len(seen[False]) == 4
+    assert all(key.get("sum_nu") is True for key in seen[True])
+    assert all("sum_nu" not in key for key in seen[False])
 
 
 def test_sum_nu_two_calls() -> None:

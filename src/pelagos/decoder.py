@@ -711,6 +711,8 @@ class RelayBPDecoder:
             c2v_key["c2v_msg"] = "code"
         if self._mu16:
             c2v_key["mu_dtype"] = "float16"
+        if self._sum_nu:
+            c2v_key["sum_nu"] = True
 
         def _c2v_grid_fn(cfg):
             bt = int(cfg.get("BTILE", self.cfg.btile))
@@ -818,6 +820,8 @@ class RelayBPDecoder:
                 vt_key["c2v_msg"] = "code"
             if self._mu16:
                 vt_key["mu_dtype"] = "float16"
+            if self._sum_nu:
+                vt_key["sum_nu"] = True
 
             def _v2c_vt_grid_fn(cfg):
                 vb = int(cfg["VBLOCK"])
@@ -1187,6 +1191,7 @@ class RelayBPDecoder:
                 **({"msg_layout": "slot"} if self._msg_slot else {}),
                 **({"c2v_msg": "code"} if self._c2v_code else {}),
                 **({"mu_dtype": "float16"} if self._mu16 else {}),
+                **({"sum_nu": True} if self._sum_nu else {}),
             },
             build_cfgs_fn=build_v2c_vtile_configs,
             kernel=v2c_and_gamma_vtile_kernel,
@@ -1351,9 +1356,12 @@ class RelayBPDecoder:
             "arrival_counter": torch.zeros(1, dtype=torch.int32, device=device_str),
             "in_leg": torch.zeros(1, dtype=torch.uint8, device=device_str),
         }
-        # Messages - use unified dtype
+        # Messages - use unified dtype. With sum_nu no kernel reads or writes muT (the c2v
+        # kernel rebuilds mu from sn_lam and sn_sum), so it is a one-element placeholder for
+        # the kernel argument instead of an [E, B] buffer.
+        mu_shape = (1,) if self._sum_nu else (self.E, B)
         tensors["muT"] = torch.zeros(
-            self.E, B, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
+            *mu_shape, dtype=torch.float16 if self._mu16 else self.dtype, device=device_str
         )
         tensors["nuT"] = torch.zeros(self.E, B, dtype=self.dtype, device=device_str)
         if self._sum_nu:
