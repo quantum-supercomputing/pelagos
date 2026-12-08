@@ -86,6 +86,14 @@ All notable changes to Pelagos are documented in this file. The format is based 
   `layered_block_seed` of `RelayBPDecoder` and `RelayDecoder`'s `backend_config`, the
   `--scheduling` and `--layered-*` flags of `pelagos_benchmark.py`, and the block-layered and
   delta-trick kernel paths. Every iteration is flood-fill (all checks, then all variables).
+- `RelayBPDecoder` uses continuous batching (refill) by default. `refill=None` (the new
+  default) refills whenever the decoder settings and the `decode()` call support it and falls
+  back to the batched loop otherwise; `refill=True` still raises on unsupported options and
+  `refill=False` turns it off. `refill_slots=None` (the new default) picks min(2048,
+  2**31 // E) rounded down to a multiple of 64. Corrections, found counts and iterations are
+  the same as without refill; `weights` can differ in the last float32 bits. On one H100 with
+  the paper presets, refill was faster at every call size from 256 to 16,384 shots, by up to
+  1.36x ([[144,12,12]]) and 1.35x ([[288,12,18]]).
 
 ### Fixed
 
