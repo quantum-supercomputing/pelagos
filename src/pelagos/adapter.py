@@ -264,8 +264,12 @@ class RelayDecoder:
             sum_nu=(None if backend_config.get("sum_nu") is None
                     else bool(backend_config["sum_nu"])),
             overlap_select=bool(backend_config.get("overlap_select", False)),
-            refill=bool(backend_config.get("refill", False)),
-            refill_slots=int(backend_config.get("refill_slots", 1000)),
+            # None (absent) keeps RelayBPDecoder's defaults: refill when the settings and
+            # the call support it, and the slot count it derives from the code size.
+            refill=(None if backend_config.get("refill") is None
+                    else bool(backend_config["refill"])),
+            refill_slots=(None if backend_config.get("refill_slots") is None
+                          else int(backend_config["refill_slots"])),
             refill_interval=int(backend_config.get("refill_interval", 8)),
         )
 
