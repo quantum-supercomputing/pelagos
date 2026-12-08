@@ -772,40 +772,46 @@ class RelayBPDecoder:
             bt = int(cfg.get("BTILE", self.cfg.btile))
             return (self.V, (B_active + bt - 1) // bt)
 
-        saved = self._get_tuned_meta(
-            kernel_name="v2c_and_gamma_btile_kernel",
-            problem_key=v2c_key,
-            build_cfgs_fn=build_v2c_btile_configs,
-            kernel=v2c_and_gamma_btile_kernel,
-            grid=(self.V, 1),
-            args=(
-                tensors["nuT"],
-                tensors["muT"],
-                graph.var_ptr,
-                graph.var_edges,
-                tensors["lambda_"],
-                log_prior_ratios,
-                tensors["gamma"],
-                tensors["posterior_ratios"],
-                tensors["hard_dec"],
-                active_idx,
-                tensors["active"],
-            ),
-            meta_base=dict(
-                B=B,
-                B_active=B_active,
-                S=self._msg_stride(B, B_active),
-                MSG_SLOT=self._msg_slot,
-                V=self.V,
-                E=self.E,
-                WRITE_HARD=True,
-                WRITE_LAM=False,
-                dtype_enum=self._dtype_enum,
-            ),
-            number=20,
-            grid_fn=_v2c_grid_fn,
-            log_name=f"v2c_and_gamma_btile_kernel[gpu={gpu_idx}]",
-        )
+        if self._sum_nu:
+            # sum_nu implies v2c_kernel="vtile", which never launches the btile v2c kernel
+            # (its config only sizes a grid the vtile path replaces). Tuning it would write
+            # the [E, B] muT rows, which sum_nu does not allocate.
+            saved = {}
+        else:
+            saved = self._get_tuned_meta(
+                kernel_name="v2c_and_gamma_btile_kernel",
+                problem_key=v2c_key,
+                build_cfgs_fn=build_v2c_btile_configs,
+                kernel=v2c_and_gamma_btile_kernel,
+                grid=(self.V, 1),
+                args=(
+                    tensors["nuT"],
+                    tensors["muT"],
+                    graph.var_ptr,
+                    graph.var_edges,
+                    tensors["lambda_"],
+                    log_prior_ratios,
+                    tensors["gamma"],
+                    tensors["posterior_ratios"],
+                    tensors["hard_dec"],
+                    active_idx,
+                    tensors["active"],
+                ),
+                meta_base=dict(
+                    B=B,
+                    B_active=B_active,
+                    S=self._msg_stride(B, B_active),
+                    MSG_SLOT=self._msg_slot,
+                    V=self.V,
+                    E=self.E,
+                    WRITE_HARD=True,
+                    WRITE_LAM=False,
+                    dtype_enum=self._dtype_enum,
+                ),
+                number=20,
+                grid_fn=_v2c_grid_fn,
+                log_name=f"v2c_and_gamma_btile_kernel[gpu={gpu_idx}]",
+            )
         self._rc_v2c_btile = int(saved.get("BTILE", self.cfg.btile))
         # Fixed, not tuned: see autotune.V2C_BTILE_BLOCK_SIZE.
         self._rc_v2c_block = V2C_BTILE_BLOCK_SIZE

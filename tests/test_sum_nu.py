@@ -167,6 +167,19 @@ def test_sum_nu_does_not_allocate_mu(mu_dtype: str) -> None:
         assert ("sn_lam" in tensors) is sum_nu
 
 
+@pytest.mark.parametrize("refill", [False, True])
+def test_sum_nu_with_an_empty_tune_cache(tmp_path, monkeypatch, refill: bool) -> None:
+    """With nothing tuned yet, every kernel the decoder tunes runs on the tensors sum_nu
+    allocates (muT is a placeholder), and the outputs still match sum_nu=False."""
+    from pelagos import autotune
+
+    monkeypatch.setattr(autotune, "DEFAULT_CACHE", tmp_path / "tune.json")
+    kw = {"refill": True, "refill_slots": 16, "refill_interval": 8} if refill else {}
+    a, b = _pair(B=100, **kw)
+    torch.cuda.synchronize()
+    assert_bit_identical(a, b)
+
+
 def test_sum_nu_autotune_keys() -> None:
     """The c2v and v2c tune keys carry sum_nu, so each mode tunes its own configs."""
     from pelagos.decoder import RelayBPDecoder
