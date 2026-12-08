@@ -163,6 +163,12 @@ def compare_statistical(
     Returns:
         The comparison report.
     """
+    arrays = (fail_a, fail_b, conv_a, conv_b, iters_a, iters_b, ehash_a, ehash_b)
+    lengths = {len(np.asarray(x).reshape(-1)) for x in arrays}
+    if len(lengths) != 1:
+        # A run stopped early (--max-seconds) has fewer shots; pairing it with a full run
+        # would compare different shots or fail to broadcast.
+        raise ValueError(f"compare_statistical needs arrays of one length, got lengths {sorted(lengths)}")
     fa, fb = np.asarray(fail_a, bool), np.asarray(fail_b, bool)
     ca, cb = np.asarray(conv_a, bool), np.asarray(conv_b, bool)
     n = int(fa.size)
@@ -170,7 +176,14 @@ def compare_statistical(
     itb = np.asarray(iters_b, dtype=np.float64)[cb]
     mean_a = float(ita.mean()) if ita.size else float("nan")
     mean_b = float(itb.mean()) if itb.size else float("nan")
-    shift = (mean_b - mean_a) / mean_a if mean_a else 0.0
+    if ita.size == 0 and itb.size == 0:
+        shift = 0.0  # neither side converged on any shot: no iteration difference to test
+    elif ita.size == 0 or itb.size == 0:
+        shift = float("inf")  # only one side converged on some shot
+    elif mean_a == 0.0:
+        shift = mean_b - mean_a  # absolute shift: a relative one is undefined at a zero mean
+    else:
+        shift = (mean_b - mean_a) / mean_a
     if ita.size and itb.size and not (np.array_equal(ita, itb)):
         ks_p = float(stats.ks_2samp(ita, itb).pvalue)
     else:

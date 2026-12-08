@@ -64,25 +64,35 @@ def bench_kernels(
     """
     from ..decoder import RelayBPDecoder
 
+    if not 0 < B_active <= B:
+        # The grid and active_idx are sized from B_active, so B_active > B indexes lanes the
+        # message buffers do not have.
+        raise ValueError(f"B_active must satisfy 0 < B_active <= B, got B_active={B_active}, B={B}")
     kw: dict[str, Any] = {k: v for k, v in RELAY_DEFAULTS.items()}
     kw.update(decoder_kwargs or {})
     dec = RelayBPDecoder(H_csr=w.H, error_priors=w.priors, **kw)
-    s, _ = sample_shots(w, B, seed=0)
-    dec.decode(torch.from_numpy(s).cuda())
-    torch.cuda.synchronize()
+    if len(dec.device_ids) != 1:
+        # A multi-GPU decode splits the batch, so no device holds the full-B buffers.
+        raise ValueError(f"kernel_bench times one GPU; got device_ids={dec.device_ids}")
     gpu_id = dec.device_ids[0]
-    tensors = dec._allocate_device_tensors(B, gpu_id)
-    tensors["active"].zero_()
-    tensors["active"][:B_active] = 1
-    active_idx = torch.arange(B_active, device=tensors["active"].device, dtype=torch.int32)
+    s, _ = sample_shots(w, B, seed=0)
+    with torch.cuda.device(gpu_id):
+        dec.decode(torch.from_numpy(s).to(f"cuda:{gpu_id}"))
+        torch.cuda.synchronize()
+        # The buffers the decode just used, as it left them. _allocate_device_tensors would
+        # return the same dict but reset it to zeros first, which is not a decode state.
+        tensors = dec._device_tensors_per_gpu[gpu_id][B]
+        tensors["active"].zero_()
+        tensors["active"][:B_active] = 1
+        active_idx = torch.arange(B_active, device=tensors["active"].device, dtype=torch.int32)
 
-    def c2v() -> None:
-        dec._launch_c2v_btile(tensors, B, active_idx=active_idx, B_active=B_active)
+        def c2v() -> None:
+            dec._launch_c2v_btile(tensors, B, active_idx=active_idx, B_active=B_active)
 
-    def v2c() -> None:
-        dec._launch_v2c_btile(tensors, B, True, active_idx=active_idx, B_active=B_active)
+        def v2c() -> None:
+            dec._launch_v2c_btile(tensors, B, True, active_idx=active_idx, B_active=B_active)
 
-    return {"c2v": _median_us(c2v, n_rep), "v2c": _median_us(v2c, n_rep)}
+        return {"c2v": _median_us(c2v, n_rep), "v2c": _median_us(v2c, n_rep)}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -99,9 +109,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--n-rep", type=int, default=50)
     p.add_argument("--decoder-kwargs", default="{}")
     a = p.parse_args(argv)
+    active_counts = [int(x) for x in a.B_active.split(",") if x] or [a.B]
+    bad = [ba for ba in active_counts if not 0 < ba <= a.B]
+    if bad:
+        p.error(f"--B-active values must satisfy 0 < B_active <= B={a.B}: {bad}")
     w = load_workload(a.name, a.circuit)
     kwargs = json.loads(a.decoder_kwargs)
-    for ba in [int(x) for x in a.B_active.split(",") if x] or [a.B]:
+    for ba in active_counts:
         r = bench_kernels(w, a.B, ba, n_rep=a.n_rep, decoder_kwargs=kwargs)
         print(json.dumps({"workload": a.name, "B": a.B, "B_active": ba, **kwargs, **r}))
 

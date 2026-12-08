@@ -194,3 +194,83 @@ def test_shots_per_call_refill_stats(tmp_path: Path) -> None:
     assert_bit_identical(dict(np.load(tmp_path / "a.npz")), dict(np.load(tmp_path / "b.npz")))
     with pytest.raises(ValueError, match="multiple"):
         run_benchmark(W18, DecoderSpec(mode="relay"), B=64, n_batches=1, seed=3, shots_per_call=100)
+
+
+def test_run_benchmark_rejects_zero_batches() -> None:
+    # Review of #8: n_batches=0 crashed in np.concatenate after the warm-up.
+    from pelagos.bench.throughput import DecoderSpec, run_benchmark
+
+    with pytest.raises(ValueError, match="n_batches"):
+        run_benchmark(None, DecoderSpec(mode="relay"), B=8, n_batches=0, seed=0)
+
+
+def test_throughput_cli_rejects_zero_batches(tmp_path) -> None:
+    from pelagos.bench.throughput import main
+
+    with pytest.raises(SystemExit):
+        main(["--circuit", str(tmp_path / "none.stim"), "--name", "x", "--B", "8", "--n-batches", "0", "--out", str(tmp_path / "o.jsonl")])
+
+
+@pytest.mark.parametrize("own_pid_listed", [True, False])
+def test_gpu_state_handles_unset_visible_devices_and_pid_namespaces(monkeypatch, own_pid_listed) -> None:
+    # Review of #8: device 1 with CUDA_VISIBLE_DEVICES unset raised IndexError, and in a
+    # container (host PIDs) the benchmark counted its own process as foreign.
+    import os
+    from pelagos.bench import throughput as tp
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(tp.torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(tp.torch.cuda, "get_device_name", lambda dev: "fake")
+    monkeypatch.setattr(tp.torch.cuda, "synchronize", lambda *a, **kw: None)
+    seen = []
+
+    def fake_smi(visible, *query):
+        seen.append(visible)
+        if "--query-compute-apps=pid" in query:
+            return f"{os.getpid() if own_pid_listed else 999999}\n"
+        return "0, 10\n"
+
+    monkeypatch.setattr(tp, "_nvidia_smi", fake_smi)
+    name, util, mem, foreign = tp._gpu_state()
+    assert seen[0] == "1" and (util, mem) == (0, 10) and foreign == 0
+
+
+_FOREIGN_PROBE = """
+from pelagos.bench.throughput import _gpu_state
+
+print(_gpu_state()[3])
+"""
+
+
+def test_foreign_process_is_seen_at_the_first_check() -> None:
+    """A process on the GPU is counted even by a check that runs before any own allocation."""
+    # Review of #23: the first check runs before the decoder is built. torch's lazy init creates
+    # no context that nvidia-smi lists, so subtracting one for "our own" app hid the only listed
+    # app -- the foreign one. This test is the foreign process; the child does the first check.
+    import os
+    import subprocess
+    import sys
+
+    from pelagos.bench.throughput import _gpu_state
+
+    if _gpu_state()[3] < 0:
+        pytest.skip("nvidia-smi is not available")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(__file__).resolve().parent.parent / "src"), env.get("PYTHONPATH", "")]
+    )
+    hold = torch.empty(2**28, dtype=torch.uint8, device="cuda")
+    torch.cuda.synchronize()
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _FOREIGN_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env=env,
+        )
+    finally:
+        del hold
+        torch.cuda.empty_cache()
+    assert done.returncode == 0, done.stderr
+    assert int(done.stdout.strip().splitlines()[-1]) >= 1

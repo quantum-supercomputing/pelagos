@@ -98,3 +98,40 @@ def test_statistical_too_few_failures_is_inconclusive() -> None:
     h = np.zeros(n, np.uint64)
     r = compare_statistical(fa, fb, c, c, it, it, h, h)
     assert not r.conclusive and not r.passed
+
+
+def _stat_inputs(n=200, fails=60, conv=True, iters=10):
+    f = np.zeros(n, bool)
+    f[:fails] = True
+    c = np.full(n, conv)
+    it = np.full(n, iters, np.int32)
+    h = np.arange(n, dtype=np.uint64)
+    return f, c, it, h
+
+
+def test_statistical_rejects_arrays_of_different_lengths() -> None:
+    # Review of #8: an early-stopped run paired with a full one must not compare.
+    fa, ca, ia, ha = _stat_inputs(200)
+    fb, cb, ib, hb = _stat_inputs(150)
+    with pytest.raises(ValueError, match="one length"):
+        compare_statistical(fa, fb, ca, cb, ia, ib, ha, hb)
+
+
+def test_statistical_no_converged_shots_on_both_sides_is_no_shift() -> None:
+    f, c, it, h = _stat_inputs(conv=False)
+    rep = compare_statistical(f, f, c, c, it, it, h, h)
+    assert rep.iter_mean_rel_shift == 0.0 and rep.passed
+
+
+def test_statistical_converged_on_one_side_only_fails() -> None:
+    f, ca, it, h = _stat_inputs(conv=False)
+    _, cb, _, _ = _stat_inputs(conv=True)
+    assert not compare_statistical(f, f, ca, cb, it, it, h, h).passed
+
+
+def test_statistical_zero_mean_uses_absolute_shift() -> None:
+    f, c, _, h = _stat_inputs()
+    zero = np.zeros(len(f), np.int32)
+    fifty = np.full(len(f), 50, np.int32)
+    rep = compare_statistical(f, f, c, c, zero, fifty, h, h)
+    assert rep.iter_mean_rel_shift == 50.0 and not rep.passed

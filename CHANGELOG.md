@@ -108,6 +108,15 @@ All notable changes to Pelagos are documented in this file. The format is based 
   failed the decoder's column check (#15). `CheckMatrices` now records `kept_columns`, the
   columns that pruning kept (`None` when nothing is pruned), and the benchmark keeps only those
   columns of each sampled batch. The bundled circuits prune nothing and are unaffected.
+- `pelagos.bench` edge cases from the review of #8: `kernel_bench` now times the kernels on the
+  state the decode leaves behind (it ran on buffers reset to zero), rejects `B_active` outside
+  `1..B` and multi-GPU decoder settings, and launches on the decoder's GPU. `throughput` rejects
+  `n_batches < 1`, no longer fails when `CUDA_VISIBLE_DEVICES` is unset on device 1 or later,
+  no longer counts its own process as foreign under a PID namespace (`gpu_busy` was always true
+  in containers), establishes its CUDA context before the first busy check so a process already
+  on the GPU is seen there too, and passes the real observables matrix to the Rust runner.
+  `compare_statistical` rejects inputs of different lengths and handles iteration means of zero
+  or with no converged shots explicitly.
 
 ## [0.1.0] - Unreleased
 
