@@ -925,6 +925,12 @@ def c2v_min_sum_btile_kernel(
             # data, so this must not overwrite the previous iteration's values before PASS 2
             # reads them. Nothing in this program reads them afterwards, and other programs
             # own other checks, so the base path is unaffected.
+            if SUM_NU:
+                # Every warp of this program loads the check data of row i in PASS 2, and
+                # this store does not depend on those loads, so without a barrier one warp
+                # can store the new values while another still reads the old ones. With
+                # num_warps > 1 that changed the outputs, depending on the tuned config.
+                tl.debug_barrier()
             _c2v_store_check(
                 chk_m1, chk_m2, chk_sp, i * ms + mc, mb, min1, min2, par_bit, deg_is_one,
                 alpha, beta, use_alpha, use_beta,

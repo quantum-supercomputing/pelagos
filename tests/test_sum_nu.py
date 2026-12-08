@@ -128,6 +128,30 @@ def test_sum_nu_bit_identical_with_per_shot_inputs() -> None:
         assert_bit_identical(a, b)
 
 
+@pytest.mark.parametrize("layout", ["lane", "slot"])
+@pytest.mark.parametrize("block, btile", [(8, 16), (4, 32), (8, 32), (2, 64)])
+def test_sum_nu_multi_tile_multi_warp(monkeypatch, layout: str, block: int, btile: int) -> None:
+    """A c2v config that splits each check row into several tiles over 4 warps.
+
+    In code mode the c2v kernel stores the new check data after its second pass, which
+    reads the old values in every warp. These configs, whose rows (degree 18) span several
+    tiles, changed the outputs before that store waited for all warps of the program.
+    """
+    from pelagos.decoder import RelayBPDecoder
+
+    tuned = RelayBPDecoder._get_tuned_meta
+
+    def pinned(self, *, kernel_name: str, **kw: Any) -> dict[str, Any]:
+        if kernel_name == "c2v_min_sum_btile_kernel":
+            return {"BLOCK_SIZE": block, "BTILE": btile, "num_warps": 4, "num_stages": 1}
+        return tuned(self, kernel_name=kernel_name, **kw)
+
+    monkeypatch.setattr(RelayBPDecoder, "_get_tuned_meta", pinned)
+    for B in (37, 50):
+        a, b = _pair(B=B, msg_layout=layout)
+        assert_bit_identical(a, b)
+
+
 def test_sum_nu_skips_the_mu_store() -> None:
     """With sum_nu the v2c kernel leaves muT untouched (it stays zero)."""
     H, p = _code()
