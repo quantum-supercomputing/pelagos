@@ -45,8 +45,27 @@ TUTORIALS_DIR = REPO_ROOT / "tutorials"
 def test_log_prior_ratios_match_formula():
     p = np.array([0.001, 0.01, 0.1, 0.3])
     llr = compute_log_prior_ratios(p)
+    np.testing.assert_array_equal(llr, np.log((1 - p) / p))
+    assert llr.dtype == np.float64
+
+
+def test_log_prior_ratios_keep_float64_precision():
+    """float64 priors produce float64 log-ratios, with no rounding step."""
+    p = np.array([0.002, 0.003, 0.005], dtype=np.float64)
+    llr = compute_log_prior_ratios(p)
+    exact = np.log((1 - p) / p)
+    error = np.abs(llr - exact).max()
+    resolution = np.spacing(exact).max()
+    # Any rounding step shows up here: a float32 round-trip is ~1e-7, eight
+    # orders of magnitude above the float64 spacing of these values.
+    assert error <= resolution
+    assert llr.dtype == np.float64
+
+
+def test_log_prior_ratios_preserve_float32_input():
+    """float32 priors produce float32 log-ratios."""
+    llr = compute_log_prior_ratios(np.array([0.002, 0.003], dtype=np.float32))
     assert llr.dtype == np.float32
-    np.testing.assert_allclose(llr, np.log((1 - p) / p), rtol=1e-6)
 
 
 def test_log_prior_ratios_are_finite_for_zero_prior():

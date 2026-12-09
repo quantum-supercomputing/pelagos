@@ -104,7 +104,7 @@ def compute_log_prior_ratios(error_priors: np.ndarray) -> np.ndarray:
     # Compute log prior ratios
     log_ratios = np.log((1 - p) / p)
 
-    return log_ratios.astype(np.float32)
+    return log_ratios
 
 
 def compute_decoding_weights(
