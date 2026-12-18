@@ -32,9 +32,10 @@
 </p>
 
 Pelagos implements min-sum belief propagation with disordered memory
-strengths (Relay-BP-S), batched across syndromes and executed as fused
-Triton kernels. It is interface-compatible with (and cross-validated
-against) the `relay-bp` Rust reference implementation, available on PyPI.
+strengths ([Relay-BP-S](https://arxiv.org/abs/2506.01779)), batched across
+syndromes and executed as fused Triton kernels. It is interface-compatible
+with (and cross-validated against) the `relay-bp` Rust reference
+implementation, available on PyPI.
 
 ## Hardware support
 
@@ -247,7 +248,24 @@ If you use Pelagos in your research, please cite:
   year={2026},
   pages={152-165},
   doi={10.1109/QSW72780.2026.00025}}
+```
 
+For multi-GPU decoding, please also cite:
+
+> X. Tang, D. Diamantopoulos, T. Müller, A. Kayi, N. M. Gonzalez, M. Osama, S. Seelam,
+> H. Pozidis, B. R. Johnson, and Y. Eckert, "Scaling Pêlagos: Multi-GPU Orchestration for
+> Relay Belief-Propagation Decoding," arXiv:2611.16285, 2026.
+> [arXiv](https://arxiv.org/abs/2611.16285)
+
+```bibtex
+@misc{tang2026scaling,
+  author={Tang, Xulong and Diamantopoulos, Dionysios and Müller, Tristan and Kayi, Apo and Gonzalez, Nelson Mimura and Osama, Muhammad and Seelam, Seetharami and Pozidis, Haralampos and Johnson, Blake R. and Eckert, Yasuko},
+  title={Scaling P{\^e}lagos: Multi-GPU Orchestration for Relay Belief-Propagation Decoding},
+  year={2026},
+  eprint={2611.16285},
+  archivePrefix={arXiv},
+  primaryClass={quant-ph},
+  url={https://arxiv.org/abs/2611.16285}}
 ```
 
 ## License
