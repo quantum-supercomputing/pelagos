@@ -1,5 +1,6 @@
 <!-- Modified 2026 by AMD to document process-per-GPU execution. -->
 <!-- Modified 2026 by AMD to link the multi-GPU tutorial. -->
+<!-- Modified 2026 by Kevin Arce to list every extra the benchmark CLI needs. -->
 
 <p align="center">
   <picture>
@@ -153,10 +154,12 @@ quality, and compare GPU counts with 1,024 shots per GPU.
 `python pelagos_benchmark.py --help` for the complete flag list; the
 important ones are `--backend {rust,triton}`, `--circuit`, `--basis`,
 `--distance`, `--rounds`, `--error-rate`, `--data-type`, and `--gpus`. It
-needs `pandas`, which ships in the `bench` extra:
+needs the `bench` extra (`pandas`), and also the `rust` and `stim` extras,
+because it imports `relay-bp` and the stim tooling with either backend:
 
 ```bash
-pip install "pelagos-decoder[gpu,bench]"     # or: uv sync --extra gpu --extra bench
+pip install "pelagos-decoder[gpu,rust,stim,bench]"
+# or: uv sync --extra gpu --extra rust --extra stim --extra bench
 ```
 
 ```bash
@@ -167,7 +170,7 @@ python pelagos_benchmark.py --backend triton \
 
 There is no single `--compare-rust` flag; to cross-check against the Rust
 reference, run the same command twice with `--backend rust` and
-`--backend triton` (the `rust` extra must be installed for the former).
+`--backend triton`.
 
 ## Included circuits
 
